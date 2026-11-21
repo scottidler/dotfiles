@@ -1,0 +1,10 @@
+[Unit]
+Description=Push an ntfy alert when the KB16 macropad stays off USB for 30s
+
+[Service]
+ExecStart=%h/.local/bin/kb16-watch.sh
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target

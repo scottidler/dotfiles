@@ -524,6 +524,12 @@ script:
     # Unit and timer come in via link:; the timer was enabled by hand before.
     systemctl --user daemon-reload
     systemctl --user enable --now swap-watch.timer
+  kb16-watch: |
+    # ntfy when the KB16 pad stays off USB for 30s. Added after it dropped on
+    # 2026-11-20 17:21:58 PST and failed to re-enumerate until replugged.
+    # Script and unit come in via link:.
+    systemctl --user daemon-reload
+    systemctl --user enable --now kb16-watch.service
   thread-watch: |
     # 1s sampler of threads, forks/s, pids/memory cgroup events and PSI, with a
     # process snapshot on spikes. Added after prek aborted with "failed to spawn
