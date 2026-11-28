@@ -16,12 +16,19 @@
 
 set -euo pipefail
 
+# Skip this file and mise shims. A mise gh shim with no version set falls back
+# to PATH, finds this wrapper, and mise aborts with "shim fallback recursion"
+# (lappy, 2026-11-28).
 real=""
 while IFS= read -r candidate; do
-    if [[ ! "$candidate" -ef "${BASH_SOURCE[0]}" ]]; then
-        real="$candidate"
-        break
+    if [[ "$candidate" -ef "${BASH_SOURCE[0]}" ]]; then
+        continue
     fi
+    if [[ "$candidate" == */mise/shims/* ]]; then
+        continue
+    fi
+    real="$candidate"
+    break
 done < <(type -ap gh)
 
 if [[ -z "$real" ]]; then
