@@ -8,7 +8,7 @@ fi
 
 # Age-encrypted secrets (GITHUB_PAT_HOME/WORK/SERVICE, GH_TOKEN, etc.) as env
 # vars. ~24ms, negligible even run on every shell. Needed everywhere (not just
-# .zshrc) so persona functions like `gh` below actually resolve their tokens in
+# .zshrc) so persona wrappers like ~/bin/gh actually resolve their tokens in
 # non-interactive/agent shells, not just interactive ones.
 eval "$(manifest -C ~/repos/scottidler/keep/manifest.yml secrets env)"
 
@@ -16,36 +16,13 @@ eval "$(manifest -C ~/repos/scottidler/keep/manifest.yml secrets env)"
 # Set here (not .zshrc) so the bare `gws` command resolves in non-interactive shells too.
 export GOOGLE_WORKSPACE_CLI_CONFIG_DIR="$HOME/.config/gws/work"
 
-# gh persona switch, mirroring the git includeIf gitdir convention in .gitconfig
-# (tatari-tv/ = work, everything else = home). GH_TOKEN always overrides gh's
-# stored/switched account, and GH_TOKEN is ambient-exported to the work PAT
-# (see keep/.env/gh-token.age -> github-pat-work.age), so home must override
-# GH_TOKEN itself here, not just GH_CONFIG_DIR. Set here (not .zshrc) so bare
-# `gh` resolves correctly in non-interactive shells too.
-#
-# The $PWD heuristic answers "which dir am I in," but the real question is "which
-# org does this call target." They diverge when a call hits a tatari-tv resource
-# from outside ~/repos/tatari-tv/* (e.g. `gh api repos/tatari-tv/marquee` from a
-# scratch dir) -> the *) branch forces home and the call 404s like "no access."
-# GH_PERSONA is an explicit per-invocation override for exactly that case; it's a
-# plain work/home toggle (not a token/secret name, so it doesn't trip the
-# secret-echo guard and reads clearly in transcripts). Both branches set GH_TOKEN
-# explicitly so identity never depends on the ambient GH_TOKEN default.
-# Usage: `GH_PERSONA=work gh api repos/tatari-tv/marquee`, or `gh-work ...`.
-# Full rationale + "404 = wrong persona" troubleshooting: rules/secrets.md
+# gh persona switch lives in ~/bin/gh (HOME/bin/gh), a wrapper ahead of
+# /usr/bin/gh on PATH: tatari-tv/ = work, everything else = home. It replaced a
+# zsh function that only typed commands saw; subprocess callers (the pr plugin,
+# bump) ran /usr/bin/gh directly as the ambient work token. GH_PERSONA forces a
+# persona when cwd and target org diverge, e.g. `gh-work api repos/tatari-tv/x`
+# from a scratch dir. Full rationale: rules/secrets.md
 # (~/repos/.claude/rules/secrets.md), "GitHub: pick the token by repo org".
-function gh() {
-    case "${GH_PERSONA:-}" in
-        work) GH_TOKEN="$GITHUB_PAT_WORK" command gh "$@" ;;
-        home) GH_TOKEN="$GITHUB_PAT_HOME" command gh "$@" ;;
-        *)
-            case "$PWD" in
-                "$HOME"/repos/tatari-tv/*) command gh "$@" ;;
-                *) GH_TOKEN="$GITHUB_PAT_HOME" command gh "$@" ;;
-            esac
-            ;;
-    esac
-}
 function gh-work() { GH_PERSONA=work gh "$@" }
 function gh-home() { GH_PERSONA=home gh "$@" }
 

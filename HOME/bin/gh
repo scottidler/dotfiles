@@ -1,0 +1,57 @@
+#!/usr/bin/env bash
+# gh with the persona picked by repo org, for every caller.
+#
+# The ambient GH_TOKEN is the WORK account. A zsh function used to pick the
+# token, but only typed commands saw it: Python's subprocess.run(["gh", ...])
+# (the tatari-skills pr plugin's create.py and watch.py, bump) ran /usr/bin/gh
+# directly and acted as work on scottidler repos ("must be a collaborator",
+# "not-author"). On PATH ahead of /usr/bin, this file covers them all.
+#
+#   GH_PERSONA=work|home   force a persona (gh-work / gh-home in .zshenv)
+#   cwd under ~/repos/tatari-tv/   work: the ambient token, untouched
+#   anywhere else                  home: $GITHUB_PAT_HOME
+#
+# Full rationale: ~/repos/.claude/rules/secrets.md, "GitHub: pick the token by
+# repo org".
+
+set -euo pipefail
+
+real=""
+while IFS= read -r candidate; do
+    if [[ ! "$candidate" -ef "${BASH_SOURCE[0]}" ]]; then
+        real="$candidate"
+        break
+    fi
+done < <(type -ap gh)
+
+if [[ -z "$real" ]]; then
+    echo "gh wrapper: no gh binary on PATH besides ${BASH_SOURCE[0]}" >&2
+    exit 127
+fi
+
+case "${GH_PERSONA:-}" in
+    work) persona=work ;;
+    home) persona=home ;;
+    *)
+        case "$PWD/" in
+            "$HOME"/repos/tatari-tv/*) persona=work ;;
+            *) persona=home ;;
+        esac
+        ;;
+esac
+
+case "$persona" in
+    work)
+        if [[ -n "${GITHUB_PAT_WORK:-}" ]]; then
+            export GH_TOKEN="$GITHUB_PAT_WORK"
+        fi
+        ;;
+    home)
+        if [[ -n "${GITHUB_PAT_HOME:-}" ]]; then
+            export GH_TOKEN="$GITHUB_PAT_HOME"
+            export GITHUB_TOKEN=""
+        fi
+        ;;
+esac
+
+exec "$real" "$@"
