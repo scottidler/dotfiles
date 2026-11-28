@@ -1243,11 +1243,17 @@ script:
   terminal-font: |
     # Ptyxis (Ubuntu 26.04 default) and GNOME Terminal each keep the font in dconf; set whichever is present.
     # Run inside the desktop session: gsettings needs the session bus.
+    # Ptyxis palette: the shipped `tango` red (#cc0000) is ~3:1 on the dark slate background, so bold red
+    # (ls archives, 01;31) looks fuzzy. HOME/.local/share/org.gnome.Ptyxis/palettes/scott.palette lifts red
+    # to #f07178 / bright #ff8f95 and keeps FiraCode Nerd Font. Linked by `link`; selected below.
     font='FiraCode Nerd Font 14'
     if gsettings list-schemas | grep -q '^org.gnome.Ptyxis$'; then
       gsettings set org.gnome.Ptyxis use-system-font false
       gsettings set org.gnome.Ptyxis font-name "$font"
       echo "ptyxis font: $font"
+      uuid=$(gsettings get org.gnome.Ptyxis default-profile-uuid | tr -d "'")
+      gsettings set "org.gnome.Ptyxis.Profile:/org/gnome/Ptyxis/Profiles/$uuid/" palette 'scott'
+      echo "ptyxis palette: scott"
     fi
     if gsettings list-schemas | grep -q '^org.gnome.Terminal.ProfilesList$'; then
       uuid=$(gsettings get org.gnome.Terminal.ProfilesList default | tr -d "'")
