@@ -126,8 +126,18 @@ fi
 # herdr's server hands its own SSH_AUTH_SOCK to every pane and never rechecks it.
 # Started from an SSH login, that is the forwarded agent, which dies with the
 # login (lappy reboot, 2026-10-24); start it on this host's keychain agent instead.
+#
+# A server started from a shell inherits that shell's env, and every pane inherits the
+# server's: SSH_CONNECTION and a dead DISPLAY made Claude Code refuse image paste
+# (2026-12-02, 2026-12-07). Attaching with no args, or a bare `herdr server`, starts
+# herdr-server.service instead, whose environment is fixed.
 herdr() {
     local keychain_env=~/.keychain/${HOST}-sh
+    if [[ $# -eq 0 || ( $# -eq 1 && $1 == server ) ]] \
+        && systemctl --user cat herdr-server.service &>/dev/null; then
+        systemctl --user start herdr-server.service
+        [[ ${1:-} == server ]] && return
+    fi
     if [[ -r $keychain_env ]]; then
         (source $keychain_env > /dev/null && command herdr "$@")
     else

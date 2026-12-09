@@ -1,0 +1,21 @@
+[Unit]
+Description=herdr server (headless, local environment)
+
+[Service]
+# Why a unit: a herdr server inherits the environment of whoever starts it, and every pane
+# inherits the server's. A server started from an SSH shell (laptop attach, agent restart,
+# self-update) put SSH_CONNECTION and a dead DISPLAY=localhost:12.0 in every pane, so Claude
+# Code answered "no image over SSH" / "no image in clipboard" (2026-12-02, 2026-12-07).
+# Started here, the server always gets this environment.
+# Pinned to 0.9.3: 0.9.4+ regressed hyperlink handling (2026-12-07).
+UnsetEnvironment=SSH_CONNECTION SSH_CLIENT SSH_TTY
+Environment=DISPLAY=:0
+Environment=WAYLAND_DISPLAY=wayland-0
+Environment=XDG_SESSION_TYPE=wayland
+# keychain exports SSH_AUTH_SOCK/SSH_AGENT_PID; the herdr shell wrapper sources the same file.
+ExecStart=/bin/sh -c '. %h/.keychain/ripr-sh; exec %h/.local/bin/herdr-0.9.3 server'
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target
