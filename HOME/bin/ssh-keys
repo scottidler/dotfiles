@@ -1,0 +1,79 @@
+#!/usr/bin/env bash
+# ssh-keys: load the work key, then the home key, into this host's keychain agent.
+#
+# Safe to run any number of times: it changes only what is wrong, and asks for a
+# passphrase only when a key has to be loaded. Other keys in the agent are kept.
+#
+#   1. start the keychain agent if it is not running
+#   2. load the keys that are missing, work before home
+#   3. point herdr's agent link at the keychain agent
+#
+# herdr moves its link again when a client attaches over SSH. That forwarded agent
+# dies with the login, so run this again if git in a pane loses its keys.
+set -euo pipefail
+
+work="${HOME}/.ssh/identities/work/id_ed25519"
+home="${HOME}/.ssh/identities/home/id_ed25519"
+link="${HOME}/.config/herdr/herdr.sock.agent"
+env_file="${HOME}/.keychain/$(uname -n)-sh"
+caller_sock="${SSH_AUTH_SOCK:-}"
+
+say() { echo "ssh-keys: $*"; }
+die() { echo "ssh-keys: $*" >&2; exit 1; }
+
+fingerprint() { ssh-keygen -lf "$1.pub" | awk '{print $2}'; }
+
+# The key's line number in the agent's list, empty when it is not loaded.
+position() { ssh-add -l 2>/dev/null | awk -v fp="$1" '$2 == fp {print NR; exit}' || true; }
+
+load() {
+  say "loading $1"
+  SSH_ASKPASS_REQUIRE=never ssh-add "$1" || die "could not load $1"
+}
+
+need_terminal() {
+  [ -t 0 ] || die "$1; run this in a terminal, it needs a passphrase"
+}
+
+command -v keychain >/dev/null || die "keychain is not installed"
+for key in "${work}" "${home}"; do
+  [ -f "${key}" ] && [ -f "${key}.pub" ] || die "missing ${key} or its .pub file"
+done
+
+# --noinherit: never adopt a forwarded or desktop agent from the calling shell.
+keychain --agents ssh --noinherit --noask --quiet
+# shellcheck source=/dev/null
+. "${env_file}" >/dev/null
+[ -S "${SSH_AUTH_SOCK}" ] || die "no agent socket at ${SSH_AUTH_SOCK}"
+
+work_fp="$(fingerprint "${work}")"
+home_fp="$(fingerprint "${home}")"
+work_at="$(position "${work_fp}")"
+home_at="$(position "${home_fp}")"
+
+if [ -n "${work_at}" ] && [ -n "${home_at}" ] && [ "${work_at}" -lt "${home_at}" ]; then
+  say "both keys are loaded, work first"
+else
+  need_terminal "the keys are missing or in the wrong order"
+  [ -n "${work_at}" ] || load "${work}"
+  # The agent appends, so home goes last only if it is added after work.
+  [ -z "${home_at}" ] || ssh-add -q -d "${home}.pub"
+  load "${home}"
+fi
+
+if [ -L "${link}" ]; then
+  if [ "$(readlink "${link}")" = "${SSH_AUTH_SOCK}" ]; then
+    say "the herdr link is correct"
+  else
+    ln -sfn "${SSH_AUTH_SOCK}" "${link}"
+    say "moved the herdr link to the keychain agent"
+  fi
+elif [ -e "${link}" ]; then
+  die "${link} is not a symlink, so it was left alone"
+fi
+
+ssh-add -l
+
+if [ "${caller_sock}" != "${SSH_AUTH_SOCK}" ] && [ "${caller_sock}" != "${link}" ]; then
+  say "this shell still uses another agent; to switch it, run: . ${env_file}"
+fi
