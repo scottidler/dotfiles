@@ -1,10 +1,10 @@
 # worktrunk (wt) user config. Linked into ~/.config/worktrunk by manifest.
 
 # Flat repos: worktrees live inside the repo's own footprint, not as siblings.
-# ~/repos/<org>/<repo>/.worktrees/<branch>. `.worktrees/` is in the global git
+# ~/repos/<org>/<repo>/.wt/<branch>. `.wt/` is in the global git
 # ignore (HOME/.config/git/ignore). Stays under ~/repos/<org>/, so the
 # includeIf "gitdir:~/repos/tatari-tv/" persona rule still fires.
-worktree-path = "{{ repo_path }}/.worktrees/{{ branch | sanitize }}"
+worktree-path = "{{ repo_path }}/.wt/{{ branch | sanitize }}"
 
 # Bare containers (<repo>/.bare + one dir per branch). repo_path is the .bare
 # dir, so `../<branch>` lands the worktree beside .bare, inside the container.
