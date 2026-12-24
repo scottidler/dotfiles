@@ -51,12 +51,13 @@ load_groq_key() {
 
 ensure_file() {
     [[ -f "$FILE" ]] && return
-    cat > "$FILE" <<'EOF'
+    cat > "$FILE" <<EOF
 ---
 title: reminders
+date: $(date +%F)
 type: reminders
 origin: authored
-tags: [reminders]
+tags: [productivity]
 ---
 
 # reminders
