@@ -1,12 +1,8 @@
-debug: true
-
+# loopr user config, for every target on this machine. A target's own
+# .loopr/config.yml wins over it, and LOOPR_<SECTION>__<KEY> wins over both.
+# `loopr daemon start` prints a warning when it cannot use this file.
 agents:
-  enabled: true
-  auto_start_implementer: true
-  auto_start_reviewer: true
-  auto_start_coordinator: false
-  pull_based_workers: true
-  worker_pool_size: 2
-
-validator:
-  enabled: false
+  implementer:
+    # How much tool output the implementer sees, in characters (about 3 per token).
+    latest-turn-chars: 100000 # the last turn, shared between its results; at least 4000
+    older-turns-chars: 100000 # all earlier turns together, newest first; 0 lists them only
