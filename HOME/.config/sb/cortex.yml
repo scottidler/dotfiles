@@ -253,10 +253,10 @@ llm:
   api-key: ESCOTE_ANTHROPIC_API_KEY
 
 fabric:
-  # mise-managed shim (matches borg.yml); self-resolves the pinned version
-  # under the daemon's stripped PATH. Explicit here because retiring the
-  # hand-built ~/.local/bin/fabric would otherwise leave `which fabric` empty.
-  binary: /home/saidler/.local/share/mise/shims/fabric
+  # Resolved through the unit's PATH, as in borg.yml: the fork build at
+  # ~/.local/bin/fabric. An absolute mise shim path broke every cortex fabric
+  # call on ripr, where mise has no fabric shim.
+  binary: fabric
 
 # ---------------------------------------------------------------------------
 # Tags-only classification (docs/design/2026-09-19-tags-only-classification.md,
