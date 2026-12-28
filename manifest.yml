@@ -539,16 +539,8 @@ script:
     systemctl --user daemon-reload
     systemctl --user enable --now thread-watch.service
   crontab: |
-    # Replaces the whole user crontab. relocate-targets' own default DEST is
-    # intel-480gb-ssd (desk); ripr's dedicated drive is 4tb.
-    case "$(hostname -s)" in
-      ripr) reloc_dest=/media/saidler/4tb/cargo-target ;;
-      *)    reloc_dest=/media/saidler/intel-480gb-ssd/cargo-target ;;
-    esac
-    {
-      primary-host && echo "0 2 * * * /home/saidler/bin/relocate-targets --dest ${reloc_dest} >> /home/saidler/.cache/relocate-targets.log 2>&1"
-      echo '*/5 * * * * /home/saidler/bin/memwatch'
-    } | crontab -
+    # Replaces the whole user crontab.
+    echo '*/5 * * * * /home/saidler/bin/memwatch' | crontab -
   udev-uinput: |
     # ydotool (Handy voice typing) and Vibe Typer write to /dev/uinput.
     sudo tee /etc/udev/rules.d/70-uinput.rules >/dev/null <<'EOF'

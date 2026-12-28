@@ -1,0 +1,1513 @@
+#!/bin/bash -p
+# repos-move: move /home/saidler/repos to the 4TB disk behind a bind mount.
+# Plan: docs/plan/2026-12-28-repos-bind-mount.md. Run the copy installed at
+# /root/repos-move/repos-move, never the one inside the tree it moves.
+#
+# Which tree is right is the "tree" key of the state file:
+#   premove  the original on the root disk, at repos or at repos.premove
+#   4tb      the copy on the 4TB disk
+# It turns to 4tb before fstab can mount the copy at boot, and back to premove
+# only after fstab cannot, so a power loss never leaves a writer on the tree
+# that the state file calls stale.
+#
+# No errexit: it is off inside any function called from a condition. Every
+# command is checked by hand, and die ends the worker process. The parent
+# process supervises the worker and recovers, so a kill or a shell error in the
+# worker is a failed step like any other.
+set -uo pipefail
+shopt -u patsub_replacement 2>/dev/null
+umask 022
+export LC_ALL=C
+
+usage() {
+  cat <<'EOF'
+usage: repos-move <mode>
+
+  preflight            check disks and repos, set mode 0750, write the inventory
+  seed                 first copy to the 4TB disk while everything runs
+  cutover              stop writers, final copy, proof, mount, start writers
+  resume               after a kill, a power loss or a failure: finish the move,
+                       or the rollback, or restore
+  verify               check the mounted tree, services and containers
+  rollback             copy the changes back and restore repos.premove
+  rollback --no-copy   restore repos.premove as it is (dead 4TB disk)
+
+Runs as root. cutover, resume and rollback end every session of the user, so
+start them outside those sessions:
+  systemd-run --collect --unit=repos-cutover /root/repos-move/repos-move cutover
+  systemd-run --collect --unit=repos-resume /root/repos-move/repos-move resume
+  systemd-run --collect --unit=repos-rollback /root/repos-move/repos-move rollback
+rollback --no-copy asks a question, so it needs a terminal:
+  systemd-run --collect --pty --unit=repos-rollback /root/repos-move/repos-move rollback --no-copy
+Result: /root/repos-move/status. Log: /var/log/repos-move.log.
+EOF
+}
+
+# --- which world: the real system, or a test directory ----------------------
+# Real root (the initial user namespace) always means the real paths. A
+# REPOS_MOVE_* variable there is a mistake and stops the run. Everyone else
+# must name a marked test directory: every path goes below it, and every
+# command that changes the system must resolve to a stub inside it.
+T=""
+WAIT_SECS=900
+POLL_SECS=2
+SYSTEM_COMMANDS=(systemctl umount chattr lsattr docker smartctl lsblk setpriv)
+
+refuse() { printf 'repos-move: %s\n' "$*" >&2; exit 2; }
+
+is_real_root() {
+  local inside outside length
+  read -r inside outside length < /proc/self/uid_map || return 1
+  [ "$EUID" = 0 ] && [ "$inside $outside $length" = "0 0 4294967295" ]
+}
+
+enter_world() {
+  local name path
+  if is_real_root; then
+    for name in $(compgen -e); do
+      case "$name" in
+        REPOS_MOVE_*) refuse "$name is set: test settings are refused for root" ;;
+        PATH|LC_ALL|TERM) ;;
+        # Keeps GIT_*, RSYNC_* and the like from every command.
+        *) export -n "${name?}" ;;
+      esac
+    done
+    export PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/root
+    return 0
+  fi
+  T="${REPOS_MOVE_TEST_ROOT:-}"
+  [ -n "$T" ] || refuse "must run as root"
+  [ "$T" = "$(realpath -e -- "$T" 2>/dev/null)" ] || refuse "test root is not a canonical path: $T"
+  [ "$T" != / ] && [ -f "$T/.repos-move-test-root" ] || refuse "not a marked test root: $T"
+  WAIT_SECS="${REPOS_MOVE_TEST_WAIT:-10}"
+  POLL_SECS=0.1
+  export PATH="$T/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+  for name in "${SYSTEM_COMMANDS[@]}"; do
+    path="$(type -P "$name")"
+    [ "$path" = "$T/bin/$name" ] || refuse "test run without a stub for $name"
+  done
+}
+
+set_paths() {
+  OWNER=saidler
+  OWNER_UID=1000
+  LIVE="$T/home/saidler/repos"
+  PREMOVE="$T/home/saidler/repos.premove"
+  DISPLACED="$T/home/saidler/repos.premove-displaced"
+  DISK="$T/media/saidler/4tb"
+  DEST="$DISK/repos"
+  # Beside the copy, not in it: --delete and the proof never meet it. It names
+  # the copy by filesystem and inode, so it vouches for no other directory.
+  DEST_ID="$DISK/.repos-move-dest"
+  DISK_DEVICE=/dev/mapper/4tb
+  LIVE_SOURCE="/dev/mapper/4tb[/repos]"
+  MARKER_NAME=.repos-on-4tb
+  VAULT=scottidler/obsidian
+
+  STATE_DIR="$T/root/repos-move"
+  STATE="$STATE_DIR/state"
+  LOG="$T/var/log/repos-move.log"
+  FSTAB="$T/etc/fstab"
+  CRYPTTAB="$T/etc/crypttab"
+  UNITS="$T/etc/systemd/system"
+  USER_UNITS="$T/etc/systemd/user"
+  LIB="$T/usr/local/lib/repos-move"
+  NTFY_SEND="$T/home/saidler/.local/bin/ntfy-send"
+  OWNER_UNITS="$T/home/saidler/.config/systemd/user"
+  CGROUPS="$T/sys/fs/cgroup"
+  SELF_CGROUP="$T/proc/self/cgroup"
+  BOOT_ID="$T/proc/sys/kernel/random/boot_id"
+  DROP_CACHES="$T/proc/sys/vm/drop_caches"
+
+  FSTAB_LINE="$DEST $LIVE none bind,nofail,x-systemd.requires-mounts-for=$DISK 0 0"
+  HEADROOM=$((40 * 1024 * 1024 * 1024))
+  ROLLBACK_HEADROOM=$((1024 * 1024 * 1024))
+  SYNC="$(type -P gnusync || type -P sync)"   # uutils sync flushes every disk
+
+  [ -z "$T" ] && return 0
+  local path
+  for path in "$LIVE" "$PREMOVE" "$DISPLACED" "$DEST" "$DEST_ID" "$STATE" "$LOG" "$FSTAB" \
+    "$CRYPTTAB" "$UNITS" "$USER_UNITS" "$LIB" "$NTFY_SEND" "$OWNER_UNITS" "$CGROUPS" \
+    "$SELF_CGROUP" "$BOOT_ID" "$DROP_CACHES"; do
+    case "$(realpath -m -- "$path")" in
+      "$T"/*) ;;
+      *) refuse "test path leaves the test root: $path" ;;
+    esac
+  done
+}
+
+# --- output -------------------------------------------------------------------
+
+log() {
+  local line
+  line="$(date '+%F %T') $*"
+  printf '%s\n' "$line" 2>/dev/null
+  printf '%s\n' "$line" >> "$LOG" 2>/dev/null
+  return 0
+}
+
+die() {
+  log "ERROR $*"
+  printf '%s\n' "$*" > "$STATE_DIR/last-error" 2>/dev/null
+  exit 1
+}
+
+set_status() {
+  log "$1"
+  printf '%s\n' "$1" | write_file "$STATE_DIR/status" 0644 || log "ERROR cannot write the status file"
+}
+
+# show_head <NUL-delimited file>: its first records, printable, to the log.
+show_head() {
+  local record count=0
+  while IFS= read -r -d '' record && [ $((count += 1)) -le 20 ]; do
+    log "  $(printf '%q' "$record")"
+  done < "$1"
+}
+
+# --- durable files --------------------------------------------------------------
+
+flush() { "$SYNC" -- "$1" && "$SYNC" -- "$(dirname -- "$1")"; }
+
+# write_file <path> <mode>: stdin replaces the file, atomically and durably.
+write_file() {
+  local tmp="$1.repos-move.tmp"
+  cat > "$tmp" && chmod "$2" -- "$tmp" && "$SYNC" -- "$tmp" &&
+    mv -fT -- "$tmp" "$1" && "$SYNC" -- "$(dirname -- "$1")"
+}
+
+declare -A S=()
+# op        none | cutover | rollback | restore | restored | complete, or degraded:
+#           the move is done, but a service did not start
+# copy      no: this rollback is --no-copy, also when resume continues it
+# writers   1: a service or login may have changed the 4TB tree
+# stranded  1: the 4TB tree may hold work that the original lacks
+# mirror    partial: a rollback copy into the original began and is not proven
+# syncthing held: masked on purpose until the vault is reconciled by hand
+STATE_KEYS=(op step phase tree writers boot stranded mirror copy syncthing)
+
+load_state() {
+  local line key
+  local -A seen=()
+  S=([op]=none [step]=0 [phase]="done" [tree]=premove [writers]=0 [boot]=none [stranded]=0 [mirror]=clean [copy]=yes [syncthing]=free)
+  [ -e "$STATE" ] || return 0
+  while IFS= read -r line; do
+    [[ "$line" =~ ^([a-z]+)=([a-z0-9-]+)$ ]] || die "state file is damaged: $STATE. Use the runbook by hand."
+    key="${BASH_REMATCH[1]}"
+    [ -n "${S[$key]+known}" ] || die "state file has an unknown key: $key"
+    S[$key]="${BASH_REMATCH[2]}"
+    seen[$key]=1
+  done < "$STATE" || die "cannot read $STATE"
+  # A default for a missing key would be a guess about which tree is right.
+  for key in "${STATE_KEYS[@]}"; do
+    [ -n "${seen[$key]:-}" ] || die "state file lacks the key $key: $STATE. Use the runbook by hand."
+  done
+  case "${S[tree]}" in premove|4tb) ;; *) die "state file names no known tree: ${S[tree]}" ;; esac
+}
+
+boot_id() { cat -- "$BOOT_ID"; }
+
+# set_state key=value ...: returns non-zero when the state is not on disk.
+set_state() {
+  local pair key
+  for pair in "$@"; do S["${pair%%=*}"]="${pair#*=}"; done
+  S[boot]="$(boot_id)" || return 1
+  for key in "${STATE_KEYS[@]}"; do printf '%s=%s\n' "$key" "${S[$key]}"; done |
+    write_file "$STATE" 0600
+}
+
+need_state() { set_state "$@" || die "cannot write $STATE"; }
+
+begin() {
+  log "step $1: $2"
+  need_state step="$1" phase=begin
+}
+finished() { need_state phase=done; }
+
+# --- processes --------------------------------------------------------------------
+
+# run <command>: like a plain call, but a signal to this shell ends the command
+# at once instead of after it.
+CHILD=""
+run() {
+  local rc
+  "$@" &
+  CHILD=$!
+  wait "$CHILD"
+  rc=$?
+  CHILD=""
+  return "$rc"
+}
+
+worker_signal() {
+  trap '' TERM HUP INT QUIT
+  if [ -n "$CHILD" ]; then
+    kill -TERM "$CHILD" 2>/dev/null
+    wait "$CHILD"
+  fi
+  die "stopped by a signal"
+}
+
+# supervise <function>: runs it as a worker process and returns its status. This
+# process outlives a signal: it passes it on and waits.
+WORKER=""
+SIGNALLED=""
+SIGNALS=(TERM HUP INT QUIT)
+parent_signal() {
+  SIGNALLED=yes
+  [ -z "$WORKER" ] || kill -TERM "$WORKER" 2>/dev/null
+}
+supervise() {
+  local rc
+  : > "$STATE_DIR/last-error"
+  ( trap worker_signal "${SIGNALS[@]}"; "$@"; exit $? ) &
+  WORKER=$!
+  while :; do
+    SIGNALLED=""
+    wait "$WORKER"
+    rc=$?
+    [ -n "$SIGNALLED" ] || break
+  done
+  WORKER=""
+  [ "$rc" = 0 ] || [ -s "$STATE_DIR/last-error" ] ||
+    printf 'the worker ended with status %s\n' "$rc" > "$STATE_DIR/last-error"
+  return "$rc"
+}
+
+# as_owner [VAR=VAL ...] <command>: with the owner's identity and no privileges.
+as_owner() {
+  setpriv --reuid="$OWNER" --regid="$OWNER" --init-groups --inh-caps=-all --no-new-privs -- \
+    env -i PATH="$PATH" LC_ALL=C USER="$OWNER" HOME="$T/home/saidler" "$@"
+}
+
+user_systemctl() {
+  as_owner XDG_RUNTIME_DIR="/run/user/$OWNER_UID" \
+    DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$OWNER_UID/bus" systemctl --user "$@"
+}
+
+# ignore_hangup: ending the sessions in step 3 can close the terminal that this
+# run was started from. That must not stop it half way.
+ignore_hangup() {
+  trap '' HUP
+  SIGNALS=(TERM INT QUIT)
+}
+
+is_active() { [ "$(systemctl is-active "$1" 2>/dev/null)" = active ]; }
+user_is_active() { [ "$(user_systemctl is-active "$1" 2>/dev/null)" = active ]; }
+
+# until_true <command>: polls until it succeeds, for at most WAIT_SECS.
+until_true() {
+  local end=$((SECONDS + WAIT_SECS))
+  until "$@"; do
+    [ "$SECONDS" -lt "$end" ] || return 1
+    sleep "$POLL_SECS"
+  done
+}
+
+# cgroup_empty <path under the cgroup root>: no process in it or below it.
+cgroup_empty() {
+  local events="$CGROUPS/$1/cgroup.events"
+  [ -e "$CGROUPS/$1" ] || return 0
+  grep -qx 'populated 0' "$events" || [ ! -e "$CGROUPS/$1" ]
+}
+
+# lsof exits 1 for "nothing found" and for errors alike. With -Q, "nothing
+# found" is 0. A directory it cannot read is only a warning, still with 0, so
+# any message about the tree is an error. Other warnings name other filesystems.
+no_open_files() {
+  local rc err="$STATE_DIR/lsof.err" out="$STATE_DIR/lsof.out"
+  run lsof -Q +D "$1" > "$out" 2> "$err"
+  rc=$?
+  if [ "$rc" != 0 ] || grep -qF -- "$1" "$err"; then
+    log "ERROR lsof failed on $1 (status $rc)"
+    head -n 20 -- "$err" >> "$LOG"
+    return 1
+  fi
+  if [ -s "$out" ]; then
+    log "ERROR open files under $1:"
+    head -n 40 -- "$out" >> "$LOG"
+    return 1
+  fi
+}
+
+# --- facts about the trees --------------------------------------------------------
+
+mount_source() { findmnt -nro SOURCE --mountpoint "$1" 2>/dev/null; }
+is_mounted() { [ -n "$(mount_source "$1")" ]; }
+live_is_4tb() { [ "$(mount_source "$LIVE")" = "$LIVE_SOURCE" ] && same_directory "$LIVE" "$DEST"; }
+same_directory() {
+  local a b
+  a="$(stat -c '%d:%i' -- "$1")" && b="$(stat -c '%d:%i' -- "$2")" && [ "$a" = "$b" ]
+}
+real_directory() { [ -d "$1" ] && [ ! -L "$1" ]; }
+# Filesystem id and inode: unchanged by a rename or a reboot.
+tree_id() { printf '%s:%s\n' "$(stat -f -c %i -- "$1")" "$(stat -c %i -- "$1")"; }
+has_id() { real_directory "$1" && [ -s "$2" ] && [ "$(tree_id "$1")" = "$(cat -- "$2")" ]; }
+is_empty() { local first; first="$(find "$1" -mindepth 1 -maxdepth 1 -print -quit)" && [ -z "$first" ]; }
+# has_entries: false also when the directory cannot be read. The marker alone is
+# no content.
+has_entries() {
+  local first
+  first="$(find "$1" -mindepth 1 -maxdepth 1 ! -name "$MARKER_NAME" -print -quit)" && [ -n "$first" ]
+}
+is_stub() { real_directory "$LIVE" && ! is_mounted "$LIVE" && is_empty "$LIVE"; }
+
+need_disk() { [ "$(mount_source "$DISK")" = "$DISK_DEVICE" ] || die "$DISK is not a mount from $DISK_DEVICE"; }
+
+need_no_mount_below() {
+  local target targets
+  targets="$(findmnt -nlo TARGET)" && [ -n "$targets" ] || die "cannot list the mounts"
+  while IFS= read -r target; do
+    case "$target" in "$1"/*) die "something is mounted below $1: $target" ;; esac
+  done <<< "$targets"
+}
+
+free_bytes() { df -B1 --output=avail -- "$1" | tail -n 1 | tr -d ' '; }
+
+# tree_bytes <dir>: the larger of allocated and apparent size, because rsync
+# writes holes out. A file that vanishes during the scan is not an error here.
+tree_bytes() {
+  local allocated apparent
+  allocated="$(du -s -B1 -- "$1" 2>/dev/null | cut -f1)"
+  apparent="$(du -s -B1 --apparent-size -- "$1" 2>/dev/null | cut -f1)"
+  [[ "$allocated" =~ ^[0-9]+$ && "$apparent" =~ ^[0-9]+$ ]] || return 1
+  if [ "$allocated" -gt "$apparent" ]; then printf '%s\n' "$allocated"; else printf '%s\n' "$apparent"; fi
+}
+
+# need_disk_space: the 4TB disk takes the whole tree and keeps the headroom.
+# What an earlier seed already copied counts as room.
+need_disk_space() {
+  local size free copied=0
+  size="$(tree_bytes "$LIVE")" || die "cannot measure $LIVE"
+  free="$(free_bytes "$DISK")" || die "cannot measure free space on $DISK"
+  if [ -d "$DEST" ]; then copied="$(tree_bytes "$DEST")" || die "cannot measure $DEST"; fi
+  log "tree $size bytes, 4TB disk free $free bytes, already copied $copied bytes"
+  [ $((free + copied)) -ge $((size + HEADROOM)) ] || die "not enough space on $DISK"
+}
+
+# --- git --------------------------------------------------------------------------
+
+# list_stores <root>: every object store, NUL-delimited. The one count that both
+# preflight and the proof use. A store is a directory with objects/, refs/ and
+# HEAD: a .git, a .bare, a bare repo, a submodule's store. A linked worktree has
+# no objects/, so it adds nothing.
+list_stores() {
+  find "$1" -ignore_readdir_race -type d -name objects \
+    -execdir test -f HEAD -a -d refs ';' -printf '%h\0' | sort -z
+}
+
+# owner_git [VAR=VAL ...] -- <args>: git as the owner of the tree, never as root.
+# No lock, no fetch, no fsmonitor, no hook.
+owner_git() {
+  local -a settings=()
+  while [ "$1" != -- ]; do settings+=("$1"); shift; done
+  shift
+  as_owner GIT_OPTIONAL_LOCKS=0 GIT_NO_LAZY_FETCH=1 GIT_TERMINAL_PROMPT=0 "${settings[@]}" \
+    git -c core.fsmonitor=false -c core.hooksPath=/dev/null "$@" < /dev/null
+}
+
+# alternates_in <root> <store>: the store's absolute alternates that point below
+# LIVE, moved to <root>, colon-separated. LIVE is an empty directory during the
+# proof, so git cannot follow them there.
+alternates_in() {
+  local line joined="" file="$2/objects/info/alternates"
+  [ -s "$file" ] || return 0
+  while IFS= read -r line || [ -n "$line" ]; do
+    case "$line" in
+      *:*) return 1 ;;
+      "$LIVE"/*) joined="${joined:+$joined:}$1/${line#"$LIVE"/}" ;;
+    esac
+  done < "$file"
+  printf '%s' "$joined"
+}
+
+# fsck_store <root> <store> <output file>: git's status. The output does not
+# name the root, so the same store in two trees compares equal.
+fsck_store() {
+  local alternates rc line
+  alternates="$(alternates_in "$1" "$2")" || { echo "alternates with a colon in the path" > "$3"; return 99; }
+  # GIT_WORK_TREE: an absolute core.worktree is dead during the proof as well.
+  run owner_git GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null GIT_WORK_TREE=/ \
+    ${alternates:+"GIT_ALTERNATE_OBJECT_DIRECTORIES=$alternates"} -- \
+    --git-dir="$2" fsck --no-dangling --no-progress > "$3.raw" 2>&1
+  rc=$?
+  # Sorted: git names bad refs in directory order, which a copy does not keep.
+  while IFS= read -r line || [ -n "$line" ]; do printf '%s\n' "${line//"$1"/TREE}"; done < "$3.raw" | sort > "$3"
+  return "$rc"
+}
+
+# check_stores <root> [<source root>]: fsck of every store. Sets STORE_COUNT.
+#
+# Some repos carry test fixtures that git fsck rejects. The move did not break
+# them, so preflight (no source root) lists them in fsck.known. In a proof, a
+# store may fail only if its source fails with the same status and output, and,
+# in a cutover, only if preflight listed it.
+STORE_COUNT=0
+check_stores() {
+  local root="$1" source="${2:-}" store name rc bad=0
+  local list="$STATE_DIR/stores.list" known="$STATE_DIR/fsck.known" out="$STATE_DIR/fsck.out"
+  STORE_COUNT=0
+  run list_stores "$root" > "$list" || { log "ERROR cannot list the object stores of $root"; return 1; }
+  [ -n "$source" ] || : > "$known.new" || return 1
+  while IFS= read -r -d '' store; do
+    STORE_COUNT=$((STORE_COUNT + 1))
+    fsck_store "$root" "$store" "$out"
+    rc=$?
+    [ "$rc" != 0 ] || continue
+    name="${store#"$root"/}"
+    if [ -z "$source" ]; then
+      printf '%s\0' "$name" >> "$known.new" || return 1
+      log "WARN git fsck already fails here (status $rc): $(printf '%q' "$store")"
+      head -n 5 -- "$out" >> "$LOG"
+      continue
+    fi
+    fsck_store "$source" "$source/$name" "$out.source"
+    if [ "$?" = "$rc" ] && cmp -s -- "$out" "$out.source" &&
+      { [ "$source" = "$DEST" ] || grep -qzxF -- "$name" "$known"; }; then
+      log "git fsck fails as it does in the source: $(printf '%q' "$store")"
+      continue
+    fi
+    bad=$((bad + 1))
+    log "ERROR git fsck failed (status $rc): $(printf '%q' "$store")"
+    head -n 5 -- "$out" >> "$LOG"
+  done < "$list"
+  [ -n "$source" ] || mv -fT -- "$known.new" "$known" || return 1
+  log "git fsck: $STORE_COUNT object stores under $root, $bad failed"
+  [ "$bad" = 0 ]
+}
+
+# no_filters <dir>: settings that blank every clean filter the repo or the owner
+# configured. git status runs them, and git-lfs writes into the repo. A file
+# that needs its filter shows as dirty instead.
+no_filters() {
+  local key count=0
+  while IFS= read -r -d '' key; do
+    printf 'GIT_CONFIG_KEY_%s=%s\0GIT_CONFIG_VALUE_%s=%s\0' "$count" "$key" "$count" \
+      "$(case "$key" in *.required) echo false ;; esac)"
+    count=$((count + 1))
+  done < <(owner_git -- -C "$1" config --null --name-only --get-regexp '^filter\..*\.(clean|process|required)$')
+  printf 'GIT_CONFIG_COUNT=%s\0' "$count"
+}
+
+# inventory: one line per working tree and per object store. Fails when git
+# refuses one.
+inventory() {
+  local entry dir ceiling dirty ahead branches stashes store refused=0 out="$STATE_DIR/inventory.txt"
+  local -a quiet
+  find "$LIVE" -ignore_readdir_race -name .git -print0 > "$STATE_DIR/dotgit.list" ||
+    { log "ERROR cannot list the repos"; return 1; }
+  : > "$out" || return 1
+  while IFS= read -r -d '' entry; do
+    dir="${entry%/.git}"
+    if { [ -f "$entry" ] && [ ! -s "$entry" ]; } || { [ -d "$entry" ] && [ ! -e "$entry/HEAD" ]; }; then
+      printf 'not-a-repo %q\n' "$entry" >> "$out"
+      continue
+    fi
+    # Without a ceiling, git skips a broken .git and answers for a repo above it.
+    ceiling="GIT_CEILING_DIRECTORIES=$(dirname -- "$dir")"
+    if ! owner_git "$ceiling" -- -C "$dir" rev-parse --git-dir > /dev/null 2> "$STATE_DIR/git.err"; then
+      refused=$((refused + 1))
+      log "ERROR git refuses $(printf '%q' "$dir"): $(head -n 1 -- "$STATE_DIR/git.err")"
+      continue
+    fi
+    if [ "$(owner_git "$ceiling" -- -C "$dir" rev-parse --is-inside-work-tree 2>/dev/null)" != true ]; then
+      printf 'bare %q\n' "$dir" >> "$out"
+      continue
+    fi
+    mapfile -d '' -t quiet < <(no_filters "$dir")
+    dirty="$(owner_git "$ceiling" "${quiet[@]}" -- -C "$dir" status --porcelain=v1 -z --no-renames \
+      --ignore-submodules=dirty 2> "$STATE_DIR/git.err" | tr -cd '\0' | wc -c)" || {
+      refused=$((refused + 1))
+      log "ERROR git status failed in $(printf '%q' "$dir"): $(head -n 1 -- "$STATE_DIR/git.err")"
+      continue
+    }
+    ahead=0
+    if owner_git "$ceiling" -- -C "$dir" rev-parse -q --verify HEAD > /dev/null 2>&1; then
+      ahead="$(owner_git "$ceiling" -- -C "$dir" rev-list --count HEAD --not --remotes 2>/dev/null)" || ahead=unknown
+    fi
+    printf 'worktree dirty=%s unpushed=%s %q\n' "$dirty" "$ahead" "$dir" >> "$out"
+  done < "$STATE_DIR/dotgit.list"
+  while IFS= read -r -d '' store; do
+    branches="$(owner_git -- --git-dir="$store" rev-list --count --branches --not --remotes 2>/dev/null)" || branches=unknown
+    stashes=0
+    if owner_git -- --git-dir="$store" show-ref -q --verify refs/stash 2>/dev/null; then
+      stashes="$(owner_git -- --git-dir="$store" rev-list --count --walk-reflogs refs/stash 2>/dev/null)" || stashes=unknown
+    fi
+    printf 'store unpushed=%s stashed=%s %q\n' "$branches" "$stashes" "$store" >> "$out"
+  done < "$STATE_DIR/stores.list"
+  log "inventory: $out"
+  [ "$refused" = 0 ]
+}
+
+# --- copy and proof -----------------------------------------------------------------
+
+# need_copy <from> <to>: the checks before every rsync.
+need_copy() {
+  local side
+  need_disk
+  for side in "$1" "$2"; do
+    case "$side" in
+      "$DEST") has_id "$DEST" "$DEST_ID" || die "$DEST does not carry the marker of this move ($DEST_ID)" ;;
+      "$PREMOVE") has_id "$PREMOVE" "$STATE_DIR/premove.id" || die "$PREMOVE is not the tree this move set aside" ;;
+      "$LIVE") real_directory "$LIVE" && ! is_mounted "$LIVE" || die "$LIVE is not a plain directory" ;;
+      *) die "not a tree of this move: $side" ;;
+    esac
+  done
+  has_entries "$1" || die "source is empty: $1"
+  # Two disks cannot overlap, whatever the paths or bind mounts say.
+  [ "$(stat -c %d -- "$1")" != "$(stat -c %d -- "$2")" ] || die "source and destination are on one disk: $1 $2"
+  # rsync --delete would reach into a mount below the destination.
+  need_no_mount_below "$1"
+  need_no_mount_below "$2"
+}
+
+# manifest <dir>: one NUL-terminated record per entry, sorted. "//" cannot occur
+# inside a path that find prints, so path and link target cannot run together.
+manifest() {
+  ( cd -- "$1" && find . -path "./$MARKER_NAME" -prune -o \
+    \( -type f -printf '%y %m %U:%G %s %T@ %P//\0' -o -printf '%y %m %U:%G %P//%l\0' \) ) | sort -z
+}
+
+# The destination was flushed, so all of it can leave memory.
+drop_page_cache() { printf '1\n' > "$DROP_CACHES"; }
+
+# prove <from> <to> <expected store count>: the two trees are the same. Runs
+# every check, so one run names every kind of difference.
+prove() {
+  local from="$1" to="$2" expected="$3" bad=0 rc
+  local out="$STATE_DIR/proof.rsync" a="$STATE_DIR/manifest.from" b="$STATE_DIR/manifest.to"
+  local -a exclude=()
+  # Only the 4TB tree may hold the marker, and only a rollback copies from it.
+  if [ "$from" = "$DEST" ]; then
+    exclude=("--exclude=/$MARKER_NAME")
+    [ ! -e "$to/$MARKER_NAME" ] || { log "ERROR $to holds the marker of the 4TB tree"; bad=1; }
+  else
+    [ ! -e "$to/$MARKER_NAME" ] && [ ! -e "$from/$MARKER_NAME" ] || { log "ERROR a marker exists before the proof"; bad=1; }
+  fi
+  # Else the checksum may read what the last copy left in memory, not the disk.
+  drop_page_cache || { log "ERROR cannot drop the page cache"; bad=1; }
+  run rsync -aHAXnc -i --delete "${exclude[@]}" -- "$from/" "$to/" > "$out" 2>> "$LOG"
+  rc=$?
+  if [ "$rc" != 0 ] || [ -s "$out" ]; then
+    bad=1
+    log "ERROR the checksum comparison differs (rsync status $rc)"
+    # A rollback copies by checksum, so only a cutover can meet this.
+    [ "$from" = "$DEST" ] ||
+      log "  A listed file that differs only in content is skipped by every seed: remove it from the copy, then seed again."
+    head -n 20 -- "$out" >> "$LOG"
+  fi
+  if ! run manifest "$from" > "$a" || ! run manifest "$to" > "$b"; then
+    bad=1
+    log "ERROR cannot list both trees"
+  elif ! cmp -s -- "$a" "$b"; then
+    bad=1
+    log "ERROR the file lists differ:"
+    comm -z -3 "$a" "$b" > "$STATE_DIR/manifest.diff"
+    show_head "$STATE_DIR/manifest.diff"
+  fi
+  check_stores "$to" "$from" || bad=1
+  if [ "$STORE_COUNT" != "$expected" ]; then
+    bad=1
+    log "ERROR $STORE_COUNT object stores in $to, expected $expected"
+  fi
+  no_open_files "$from" || bad=1
+  [ "$bad" = 0 ] || die "the copy is not proven: $from -> $to"
+  log "proven: $from = $to"
+}
+
+count_stores() { list_stores "$1" | tr -cd '\0' | wc -c; }
+
+# --- files under /etc -----------------------------------------------------------------
+
+# replace_etc <path> <new content file>: keeps mode and owner of the old file.
+replace_etc() {
+  local tmp="$1.repos-move.tmp"
+  cp -p -- "$1" "$tmp" && cat -- "$2" > "$tmp" && "$SYNC" -- "$tmp" &&
+    mv -fT -- "$tmp" "$1" && "$SYNC" -- "$(dirname -- "$1")"
+}
+
+# fstab_awk <mode>: reads fstab by its fields, as mount does. Someone may have
+# spaced this script's line anew or given it an option: it is still that line.
+#   with      print fstab with the bind entry, fail if another entry has LIVE
+#   without   print fstab without the bind entry
+#   ours      succeed if the bind entry is there, with bind and nofail
+#   present   succeed if the bind entry is there, whatever its options
+#   foreign   succeed if any other active entry mounts something at LIVE
+fstab_awk() {
+  awk -v mode="$1" -v line="$FSTAB_LINE" -v source="$DEST" -v live="$LIVE" '
+    function plain(path) { gsub(/\/+/, "/", path); if (path != "/") sub(/\/$/, "", path); return path }
+    {
+      at_live = ($1 !~ /^#/ && plain($2) == live)
+      bind = (at_live && plain($1) == source)
+      if (at_live && !bind) foreign = 1
+      if (bind) { found = 1; good = (("," $4 ",") ~ /,bind,/ && ("," $4 ",") ~ /,nofail,/) }
+      if (mode == "with" || (mode == "without" && !bind)) print
+    }
+    END {
+      if (mode == "with") { if (foreign) exit 1; if (!found) print line }
+      if (mode == "ours") exit !(found && good)
+      if (mode == "present") exit !found
+      if (mode == "foreign") exit !foreign
+    }' "$FSTAB"
+}
+fstab_with() { fstab_awk with; }
+fstab_without() { fstab_awk without; }
+
+crypttab_with() {
+  awk '
+    $1 == "4tb" {
+      entries++
+      if (("," $4 ",") !~ /,nofail,/) {
+        sub(/[[:space:]]+$/, "")
+        if (NF == 2) $0 = $0 " none nofail"
+        else if (NF == 3) $0 = $0 " nofail"
+        else $0 = $0 ",nofail"
+      }
+    }
+    { print }
+    END { if (entries != 1) exit 1 }' "$CRYPTTAB"
+}
+crypttab_without() { awk '$1 == "4tb" { sub(/,nofail[[:space:]]*$/, "") } { print }' "$CRYPTTAB"; }
+
+# tab_add <name> <path>: <name>.orig is the backup, <name>.after says that this
+# script changed the file, and to what.
+tab_add() {
+  local name="$1" path="$2" new="$STATE_DIR/$1.new"
+  "${name}_with" > "$new" || return 1
+  cmp -s -- "$new" "$path" && return 0
+  cp -p -- "$path" "$STATE_DIR/$name.orig" && flush "$STATE_DIR/$name.orig" &&
+    write_file "$STATE_DIR/$name.after" 0600 < "$new" &&
+    replace_etc "$path" "$new"
+}
+
+# tab_undo <name> <path>: puts the backup back when nobody else edited the file
+# since, else takes only this script's change out.
+tab_undo() {
+  local name="$1" path="$2" new="$STATE_DIR/$1.new"
+  if [ -e "$STATE_DIR/$name.after" ] && cmp -s -- "$path" "$STATE_DIR/$name.after"; then
+    replace_etc "$path" "$STATE_DIR/$name.orig" || return 1
+  elif [ -e "$STATE_DIR/$name.after" ] || { [ "$name" = fstab ] && fstab_awk present; }; then
+    "${name}_without" > "$new" || return 1
+    cmp -s -- "$new" "$path" || replace_etc "$path" "$new" || return 1
+  fi
+  rm -f -- "$STATE_DIR/$name.after"   # regenerable: tab_add writes it
+}
+
+# undo_fstab: afterwards no boot mounts anything at LIVE, or this fails.
+undo_fstab() {
+  tab_undo fstab "$FSTAB" || return 1
+  if fstab_awk foreign || fstab_awk present; then
+    log "ERROR $FSTAB still mounts something at $LIVE"
+    return 1
+  fi
+}
+
+GUARD_FILES=()
+list_guards() {
+  GUARD_FILES=(
+    "$UNITS/docker.service.d/50-repos-mounted.conf"
+    "$UNITS/user@$OWNER_UID.service.d/50-repos-mounted.conf"
+    "$UNITS/cron.service.d/50-repos-mounted.conf"
+    "$USER_UNITS/borg.service.d/50-repos-mounted.conf"
+    "$USER_UNITS/cortex.service.d/50-repos-mounted.conf"
+    "$USER_UNITS/syncthing.service.d/50-repos-mounted.conf"
+    "$UNITS/repos-mounted.service"
+    "$UNITS/repos-mounted-alert.service"
+    "$LIB/repos-mounted-check"
+    "$LIB/repos-mounted-alert"
+    "$LIB/ntfy-send"
+  )
+}
+
+install_guards() {
+  local file unit
+  mkdir -p -- "$UNITS" "$USER_UNITS" "$LIB" || return 1
+  # The alert must work without the tree, so it gets its own copy of the sender.
+  if [ ! -s "$LIB/ntfy-send" ]; then
+    write_file "$LIB/ntfy-send" 0755 < "$NTFY_SEND" || return 1
+  fi
+  write_file "$LIB/repos-mounted-check" 0755 <<EOF || return 1
+#!/bin/sh
+# Installed by repos-move. Fails unless the 4TB tree is mounted.
+source="\$(findmnt -nro SOURCE --mountpoint '$LIVE')"
+if [ "\$source" != '$LIVE_SOURCE' ]; then
+  echo "$LIVE is mounted from '\$source', not from $LIVE_SOURCE" >&2
+  exit 1
+fi
+if [ ! -f '$LIVE/$MARKER_NAME' ]; then
+  echo "$LIVE/$MARKER_NAME is missing" >&2
+  exit 1
+fi
+EOF
+  write_file "$LIB/repos-mounted-alert" 0755 <<EOF || return 1
+#!/bin/bash
+# Installed by repos-move. Reads nothing under $LIVE.
+host="\$(hostname -s)"
+for delay in 0 5 30 120; do
+  sleep "\$delay"
+  '$LIB/ntfy-send' --title "repos not mounted on \$host" --priority high --tag rotating_light \\
+    "$LIVE on \$host is not the 4TB mount. docker stays down. See: systemctl status repos-mounted" && exit 0
+done
+exit 1
+EOF
+  write_file "$UNITS/repos-mounted.service" 0644 <<EOF || return 1
+[Unit]
+Description=Check that $LIVE is the bind mount from the 4TB disk
+After=home-saidler-repos.mount
+OnFailure=repos-mounted-alert.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=$LIB/repos-mounted-check
+EOF
+  # A unit of its own: retries must not hold up user@$OWNER_UID, which waits for
+  # repos-mounted.service.
+  write_file "$UNITS/repos-mounted-alert.service" 0644 <<EOF || return 1
+[Unit]
+Description=ntfy alert: $LIVE is not mounted
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+TimeoutStartSec=400
+ExecStart=$LIB/repos-mounted-alert
+EOF
+  for file in "${GUARD_FILES[@]:0:6}"; do
+    mkdir -p -- "$(dirname -- "$file")" || return 1
+    unit="$(basename -- "$(dirname -- "$file")")"
+    case "$unit" in
+      docker.service.d) printf '[Unit]\nRequires=repos-mounted.service\nAfter=repos-mounted.service\n' ;;
+      user@*|cron.service.d) printf '[Unit]\nWants=repos-mounted.service\nAfter=repos-mounted.service\n' ;;
+      *) printf '[Unit]\nAssertPathExists=%s\n' "$LIVE/$MARKER_NAME" ;;
+    esac | write_file "$file" 0644 || return 1
+  done
+}
+
+remove_guards() {
+  local file bad=0
+  for file in "${GUARD_FILES[@]}"; do
+    rm -f -- "$file" || bad=1   # regenerable: install_guards writes them
+  done
+  for file in "${GUARD_FILES[@]:0:6}" "$LIB/ntfy-send"; do
+    [ ! -d "$(dirname -- "$file")" ] ||
+      rmdir --ignore-fail-on-non-empty -- "$(dirname -- "$file")" || bad=1
+  done
+  return "$bad"
+}
+
+# --- services --------------------------------------------------------------------------
+
+STOPPED_UNITS=(cron.service anacron.service anacron.timer docker.socket docker.service)
+STARTED_LAST=(docker.socket docker.service cron.service anacron.timer)
+OWNER_SERVICES=(borg.service cortex.service syncthing.service)
+
+# record_running [keep]: what to start again. keep adds to the lists of the
+# cutover: after a boot without the 4TB disk the guards held the services down,
+# and "not running now" does not mean "not wanted".
+record_running() {
+  local unit list="$STATE_DIR/units.active" old=/dev/null old_containers=/dev/null
+  if [ "${1:-}" = keep ]; then
+    [ ! -e "$list" ] || old="$list"
+    [ ! -e "$STATE_DIR/containers" ] || old_containers="$STATE_DIR/containers"
+  fi
+  {
+    cat -- "$old"
+    for unit in "${STARTED_LAST[@]}" "user@$OWNER_UID.service"; do
+      ! is_active "$unit" || printf 'system %s\n' "$unit"
+    done
+    for unit in "${OWNER_SERVICES[@]}"; do
+      ! user_is_active "$unit" || printf 'user %s\n' "$unit"
+    done
+  } | sort -u > "$list.new" || return 1
+  cat -- "$old_containers" > "$STATE_DIR/containers.new" || return 1
+  if is_active docker.service; then
+    docker ps --filter status=running --format '{{.Names}}' >> "$STATE_DIR/containers.new" || return 1
+  fi
+  sort -u -- "$STATE_DIR/containers.new" | write_file "$STATE_DIR/containers" 0600 &&
+    write_file "$list" 0600 < "$list.new"
+}
+was_running() { grep -qxF -- "$1 $2" "$STATE_DIR/units.active"; }
+
+stop_unit() { timeout "$WAIT_SECS" systemctl stop "$1"; }
+
+need_outside_user_slice() {
+  local cgroup
+  cgroup="$(cat -- "$SELF_CGROUP")" || refuse "cannot read $SELF_CGROUP"
+  case "$cgroup" in
+    */user.slice/*) refuse "this run would end its own session. Use: systemd-run --collect --unit=repos-$MODE $STATE_DIR/repos-move $MODE" ;;
+  esac
+}
+
+syncthing_masked() { [ "$(readlink -- "$USER_UNITS/syncthing.service" 2>/dev/null)" = /dev/null ]; }
+
+# Steps 2 and 3. The global mask needs no user manager and survives a reboot.
+stop_jobs() {
+  local unit
+  for unit in "${STOPPED_UNITS[@]}"; do
+    stop_unit "$unit" || die "cannot stop $unit"
+    ! is_active "$unit" || die "$unit is still active"
+  done
+  for unit in cron.service anacron.service; do
+    until_true cgroup_empty "system.slice/$unit" || die "a child of $unit is still running"
+  done
+}
+stop_sessions() {
+  syncthing_masked || systemctl --global mask syncthing.service >> "$LOG" 2>&1 || die "cannot mask syncthing"
+  syncthing_masked || die "syncthing is not masked"
+  systemctl --runtime mask "user@$OWNER_UID.service" >> "$LOG" 2>&1 || die "cannot mask user@$OWNER_UID"
+  [ "$(systemctl show -p LoadState --value "user@$OWNER_UID.service")" = masked ] || die "user@$OWNER_UID is not masked"
+  stop_unit "user@$OWNER_UID.service" || die "cannot stop user@$OWNER_UID"
+  stop_unit "user-$OWNER_UID.slice" || die "cannot stop user-$OWNER_UID.slice"
+  until_true cgroup_empty "user.slice/user-$OWNER_UID.slice" || die "a session of $OWNER is still running"
+}
+
+SYNCTHING_RELEASE="sudo systemctl --global unmask syncthing.service && systemctl --user daemon-reload && systemctl --user start syncthing.service"
+syncthing_held() { [ "${S[syncthing]}" = held ]; }
+
+unmask_syncthing() { ! syncthing_masked || systemctl --global unmask syncthing.service >> "$LOG" 2>&1; }
+unmask_user_manager() { systemctl --runtime unmask "user@$OWNER_UID.service" >> "$LOG" 2>&1; }
+
+start_unit() {
+  was_running system "$1" || return 0
+  systemctl start "$1" >> "$LOG" 2>&1 && is_active "$1"
+}
+start_owner_services() {
+  local unit bad=0
+  was_running system "user@$OWNER_UID.service" || return 0
+  user_systemctl daemon-reload >> "$LOG" 2>&1 || return 1
+  for unit in "${OWNER_SERVICES[@]}"; do
+    was_running user "$unit" || continue
+    if [ "$unit" = syncthing.service ] && syncthing_masked; then
+      # Held on purpose is not a failure. Any other mask is.
+      syncthing_held && continue
+    fi
+    user_systemctl start "$unit" >> "$LOG" 2>&1 && user_is_active "$unit" || { log "ERROR cannot start $unit"; bad=1; }
+  done
+  return "$bad"
+}
+# allow_login: after a recovery that failed, let the owner log in to repair it,
+# and nothing else. With the 4TB tree mounted a login can change it, so that goes
+# on disk first.
+allow_login() {
+  if is_mounted "$LIVE" && ! set_state writers=1; then
+    log "ERROR cannot record that a login may change the tree: user@$OWNER_UID stays masked. Log in as root."
+    return 1
+  fi
+  unmask_user_manager && start_unit "user@$OWNER_UID.service" || { log "ERROR cannot start user@$OWNER_UID"; return 1; }
+}
+start_containers() {
+  local name bad=0
+  was_running system docker.service || return 0
+  while IFS= read -r name; do
+    [ "$(docker inspect -f '{{.State.Running}}' "$name" 2>/dev/null)" = true ] ||
+      docker start "$name" >> "$LOG" 2>&1 < /dev/null || { log "WARN container did not start: $name"; bad=$((bad + 1)); }
+  done < "$STATE_DIR/containers"
+  # A container is reported, not fatal: verify checks them all.
+  log "containers: $(wc -l < "$STATE_DIR/containers") recorded, $bad did not start"
+}
+
+# --- preflight and seed -------------------------------------------------------------------
+
+need_idle() {
+  case "${S[op]}" in
+    none|restored) ;;
+    complete|degraded) die "the move is already done" ;;
+    *) die "an earlier run was interrupted (${S[op]}, step ${S[step]}): run repos-move resume" ;;
+  esac
+}
+
+need_original() {
+  real_directory "$LIVE" || die "$LIVE is not a directory"
+  ! is_mounted "$LIVE" || die "$LIVE is already a mount"
+  [ ! -e "$PREMOVE" ] && [ ! -L "$PREMOVE" ] || die "$PREMOVE already exists"
+  has_entries "$LIVE" || die "source is empty: $LIVE"
+  [ ! -e "$LIVE/$MARKER_NAME" ] || die "$LIVE holds the marker of the 4TB tree"
+  # write_file would write through this name.
+  [ ! -e "$LIVE/$MARKER_NAME.repos-move.tmp" ] && [ ! -L "$LIVE/$MARKER_NAME.repos-move.tmp" ] ||
+    die "$LIVE/$MARKER_NAME.repos-move.tmp is in the way of the marker"
+  need_no_mount_below "$LIVE"
+}
+
+disk_healthy() {
+  local source disk disks report
+  source="$(findmnt -nro SOURCE --target "$1")" || return 1
+  disks="$(lsblk -nsrpo NAME,TYPE -- "${source%%\[*}" | awk '$2 == "disk" { print $1 }')" || return 1
+  [ -n "$disks" ] || return 1
+  for disk in $disks; do
+    report="$(smartctl -H "$disk" 2>&1)" && grep -Eq '(PASSED|: OK)$' <<< "$report" || { log "$report"; return 1; }
+    log "SMART health passed: $disk"
+  done
+}
+
+need_units() {
+  local unit state
+  for unit in "${STOPPED_UNITS[@]}" "user@$OWNER_UID.service"; do
+    state="$(systemctl show -p LoadState --value "$unit")"
+    [ "$state" = loaded ] || die "$unit is not loaded ($state)"
+  done
+  if syncthing_held && syncthing_masked; then
+    die "syncthing is held since rollback --no-copy. Reconcile the vault with the peers, then as $OWNER: $SYNCTHING_RELEASE"
+  fi
+  # ~/.config wins over /etc, so a unit there would survive the mask.
+  [ ! -e "$OWNER_UNITS/syncthing.service" ] || die "$OWNER_UNITS/syncthing.service would override the mask"
+  [ ! -e "$USER_UNITS/syncthing.service" ] || die "$USER_UNITS/syncthing.service is in the way of the mask"
+}
+
+do_preflight() {
+  rm -f -- "$STATE_DIR/preflight.ok"   # regenerable: this run writes it
+  need_original
+  need_disk
+  [ -n "$T" ] || [ -x "$(type -P smartctl)" ] || die "smartctl is missing: install smartmontools"
+  disk_healthy "$LIVE" || die "no SMART pass for the disk that holds $LIVE"
+  disk_healthy "$DISK" || die "no SMART pass for the disk that holds $DISK"
+  need_units
+  [ -s "$NTFY_SEND" ] || die "no alert sender at $NTFY_SEND"
+  [ -d "$LIVE/$VAULT/.stfolder" ] || die "$LIVE/$VAULT/.stfolder is missing"
+  fstab_with > /dev/null || die "$FSTAB already has another entry for $LIVE"
+  crypttab_with > /dev/null || die "$CRYPTTAB does not have exactly one 4tb line"
+  need_disk_space
+  check_stores "$LIVE" || die "cannot check the object stores"
+  printf '%s\n' "$STORE_COUNT" | write_file "$STATE_DIR/stores.count" 0600 || die "cannot write the store count"
+  inventory || die "git refuses a repo: see $LOG"
+  chmod 0750 -- "$LIVE" && [ "$(stat -c %a -- "$LIVE")" = 750 ] || die "cannot set mode 0750 on $LIVE"
+  date | write_file "$STATE_DIR/preflight.ok" 0600 || die "cannot record the preflight"
+}
+
+need_preflight() {
+  [ -e "$STATE_DIR/preflight.ok" ] || die "run repos-move preflight first"
+  [ "$(stat -c %a -- "$LIVE")" = 750 ] || die "$LIVE is not mode 0750: run repos-move preflight"
+}
+
+make_destination() {
+  if [ -e "$DEST" ] && [ "${S[stranded]}" = 1 ]; then
+    die "$DEST may hold work newer than $LIVE (rollback --no-copy left it). Move it aside by hand first."
+  fi
+  if [ -e "$DEST" ] && ! has_id "$DEST" "$DEST_ID"; then
+    real_directory "$DEST" && is_empty "$DEST" || die "$DEST exists and does not carry the marker of this move ($DEST_ID)"
+  fi
+  if ! has_id "$DEST" "$DEST_ID"; then
+    { [ -d "$DEST" ] || mkdir -m 0700 -- "$DEST"; } && tree_id "$DEST" | write_file "$DEST_ID" 0600 ||
+      die "cannot create $DEST"
+  fi
+  need_state stranded=0
+}
+
+do_seed() {
+  local rc
+  need_original
+  need_preflight
+  need_disk
+  need_disk_space
+  make_destination
+  need_copy "$LIVE" "$DEST"
+  run rsync -aHAX --numeric-ids -- "$LIVE/" "$DEST/" >> "$LOG" 2>&1
+  rc=$?
+  # 24: a file vanished while everything runs. The final copy is strict.
+  [ "$rc" = 0 ] || [ "$rc" = 24 ] || die "seed failed (rsync status $rc)"
+  date | write_file "$STATE_DIR/seed.ok" 0600 || die "cannot record the seed"
+}
+
+# --- cutover ----------------------------------------------------------------------------------
+
+do_cutover() {
+  begin 1 "install the guards, inactive"
+  record_running || die "cannot record what is running"
+  install_guards || die "cannot install the guards"
+  finished
+
+  begin 2 "stop cron, anacron and docker"
+  stop_jobs
+  finished
+
+  begin 3 "end the sessions of $OWNER"
+  stop_sessions
+  finished
+
+  begin 4 "check that the tree is idle"
+  no_open_files "$LIVE" || die "$LIVE is in use"
+  need_disk_space
+  [ "$(count_stores "$LIVE")" = "$(cat -- "$STATE_DIR/stores.count")" ] ||
+    die "the number of repos changed since preflight: run preflight again"
+  finished
+
+  tree_id "$LIVE" | write_file "$STATE_DIR/premove.id" 0600 || die "cannot record the identity of $LIVE"
+  begin 5 "set the original aside"
+  # --no-copy: only a rename. Without it, mv copies and deletes across disks.
+  mv --no-copy -T -- "$LIVE" "$PREMOVE" || die "cannot rename $LIVE"
+  "$SYNC" -- "$(dirname -- "$LIVE")" || die "cannot flush the rename"
+  mkdir -m 0755 -- "$LIVE" || die "cannot create the mountpoint"
+  chattr +i -- "$LIVE" || die "cannot make the mountpoint immutable"
+  [[ "$(lsattr -d -- "$LIVE")" =~ ^[^\ ]*i ]] || die "the mountpoint is not immutable"
+  no_open_files "$PREMOVE" || die "$PREMOVE is in use"
+  finished
+
+  begin 6 "final copy"
+  need_copy "$PREMOVE" "$DEST"
+  run rsync -aHAX --numeric-ids --delete -- "$PREMOVE/" "$DEST/" >> "$LOG" 2>&1 || die "the final copy failed"
+  "$SYNC" -f -- "$DEST" || die "cannot flush the copy"
+  finished
+
+  begin 7 "prove the copy"
+  prove "$PREMOVE" "$DEST" "$(cat -- "$STATE_DIR/stores.count")"
+  finished
+
+  mount_copy
+  start_writers
+}
+
+# Step 8. Also the way forward for resume, so every part can run twice.
+mount_copy() {
+  begin 8 "mount the copy"
+  need_disk
+  has_id "$DEST" "$DEST_ID" || die "$DEST does not carry the marker of this move ($DEST_ID)"
+  live_is_4tb || is_stub || die "$LIVE is neither the empty mountpoint nor the 4TB tree"
+  install_guards || die "cannot install the guards"
+  if [ ! -f "$DEST/$MARKER_NAME" ]; then
+    printf 'mounted at %s by repos-move\n' "$LIVE" | write_file "$DEST/$MARKER_NAME" 0444 || die "cannot write the marker"
+  fi
+  need_state tree=4tb   # before fstab: from there on, a boot mounts the copy
+  tab_add fstab "$FSTAB" || die "cannot edit $FSTAB"
+  tab_add crypttab "$CRYPTTAB" || die "cannot edit $CRYPTTAB"
+  systemctl daemon-reload || die "daemon-reload failed"
+  live_is_4tb || systemctl start home-saidler-repos.mount >> "$LOG" 2>&1 || die "cannot mount $LIVE"
+  live_is_4tb || die "$LIVE is not mounted from $LIVE_SOURCE"
+  systemctl start repos-mounted.service >> "$LOG" 2>&1 && is_active repos-mounted.service || die "repos-mounted.service failed"
+  finished
+}
+
+# Step 9. Until writers=1 is on disk, both trees are the same. The storage steps
+# are done and the copy is proven, so a service that does not start is no reason
+# to undo the move, end every session again and write into the original: it is
+# reported (op=degraded), and resume or verify goes on from there. Only a missing
+# vault undoes the move.
+start_writers() {
+  local unit bad=""
+  begin 9 "start the writers"
+  [ -d "$LIVE/$VAULT/.stfolder" ] || die "$LIVE/$VAULT/.stfolder is missing"
+  need_state writers=1
+  unmask_user_manager && start_unit "user@$OWNER_UID.service" || { log "ERROR cannot start user@$OWNER_UID"; bad+=" user@$OWNER_UID.service"; }
+  [ -d "$LIVE/$VAULT/.stfolder" ] || die "$LIVE/$VAULT/.stfolder is missing"
+  unmask_syncthing || { log "ERROR cannot unmask syncthing"; bad+=" syncthing.service"; }
+  start_owner_services || bad+=" services-of-$OWNER"
+  for unit in "${STARTED_LAST[@]}"; do
+    start_unit "$unit" || { log "ERROR cannot start $unit"; bad+=" $unit"; }
+  done
+  start_containers
+  # mirror is not touched: a partial original stays partial until a proven copy.
+  if [ -n "$bad" ]; then
+    printf '%s\n' "$bad" > "$STATE_DIR/not-started"
+    need_state op=degraded phase=done
+  else
+    need_state op=complete phase=done
+  fi
+}
+
+# report_forward <prefix> <text>: the status after a do_forward that returned 0.
+report_forward() {
+  load_state
+  if [ "${S[op]}" = degraded ]; then
+    set_status "DEGRADED $2 Did not start:$(cat -- "$STATE_DIR/not-started"). The 4TB tree is proven, mounted and in use. Repair, then run repos-move resume, then verify."
+    return 1
+  fi
+  set_status "$1$2"
+}
+
+do_forward() { mount_copy; start_writers; }
+
+# --- restore -----------------------------------------------------------------------------------
+
+unmount_live() {
+  local tries
+  for tries in 1 2 3 4 5; do
+    is_mounted "$LIVE" || return 0
+    umount -- "$LIVE" >> "$LOG" 2>&1 || { log "umount failed (try $tries)"; sleep "$POLL_SECS"; }
+  done
+  ! is_mounted "$LIVE"
+}
+
+# set_stray_aside: a power loss between the rename and the immutable mountpoint
+# lets a boot create files at LIVE. They are no part of either tree: keep them.
+set_stray_aside() {
+  local n=1
+  ! is_mounted "$LIVE" || return 1
+  while [ -e "$LIVE.stray.$n" ] || [ -L "$LIVE.stray.$n" ]; do n=$((n + 1)); done
+  mv --no-copy -T -- "$LIVE" "$LIVE.stray.$n" || return 1
+  log "WARN files written at $LIVE while the original was aside are now in $LIVE.stray.$n: merge them by hand"
+}
+
+# original_back: the original is at LIVE. Moves it there if it is not.
+original_back() {
+  if [ ! -e "$PREMOVE" ]; then
+    # Never renamed, or already back. The identity is known once step 5 began.
+    real_directory "$LIVE" && has_entries "$LIVE" && ! is_mounted "$LIVE" || return 1
+    [ ! -s "$STATE_DIR/premove.id" ] || has_id "$LIVE" "$STATE_DIR/premove.id"
+    return
+  fi
+  has_id "$PREMOVE" "$STATE_DIR/premove.id" || { log "ERROR $PREMOVE is not the tree this move set aside"; return 1; }
+  if [ -e "$LIVE" ] || [ -L "$LIVE" ]; then
+    if is_stub; then
+      chattr -i -- "$LIVE" && rmdir -- "$LIVE" || return 1
+    else
+      set_stray_aside || return 1
+    fi
+  fi
+  mv --no-copy -T -- "$PREMOVE" "$LIVE" && "$SYNC" -- "$(dirname -- "$LIVE")"
+}
+
+# do_restore: goes on after a failed action, counts it, and skips one that does
+# not apply. The caller made sure that the original is current.
+do_restore() {
+  local bad=0 unit
+  attempt() { log "restore: $1"; shift; "$@" || { log "ERROR failed: $*"; bad=$((bad + 1)); return 1; }; }
+  log "restore the original tree"
+  # The order matters. While fstab can mount the 4TB tree at boot, the state must
+  # not call that tree stale, and the original must not go back below the mount.
+  if ! attempt "unmount" unmount_live || ! attempt "fstab" undo_fstab ||
+    ! attempt "state" set_state op=restore phase=begin tree=premove ||
+    ! attempt "the original back at $LIVE" original_back; then
+    # Nothing may start on an empty directory, syncthing least of all. Logins may.
+    attempt "daemon-reload" systemctl daemon-reload
+    attempt "login" allow_login
+    log "ERROR the original is NOT back. The guards stay, syncthing stays masked, docker and cron stay down."
+    return 1
+  fi
+  if [ "${S[stranded]}" = 0 ] && [ -e "$DEST/$MARKER_NAME" ]; then
+    attempt "marker of the 4TB tree" rm -f -- "$DEST/$MARKER_NAME"
+  fi
+  attempt "crypttab" tab_undo crypttab "$CRYPTTAB"
+  attempt "guards" remove_guards
+  attempt "daemon-reload" systemctl daemon-reload
+  # After the reload docker no longer requires it, so docker does not stop too.
+  ! is_active repos-mounted.service || attempt "stop repos-mounted" systemctl stop repos-mounted.service
+  if syncthing_held; then
+    log "syncthing stays masked: the vault may be older than what the peers have"
+  elif [ ! -d "$LIVE/$VAULT/.stfolder" ]; then
+    log "ERROR $LIVE/$VAULT/.stfolder is missing: syncthing stays masked"
+    bad=$((bad + 1))
+  else
+    attempt "unmask syncthing" unmask_syncthing
+  fi
+  attempt "unmask user@$OWNER_UID" unmask_user_manager
+  if [ -e "$STATE_DIR/units.active" ]; then
+    attempt "start user@$OWNER_UID" start_unit "user@$OWNER_UID.service"
+    attempt "services of $OWNER" start_owner_services
+    for unit in "${STARTED_LAST[@]}"; do attempt "start $unit" start_unit "$unit"; done
+    start_containers
+  fi
+  [ "$bad" = 0 ] || { log "ERROR the original is back, but $bad restore actions failed"; return 1; }
+  # premove.id stays: it names this directory, renamed or not.
+  set_state op=restored step=0 phase=done writers=0 mirror=clean
+}
+
+# --- rollback -----------------------------------------------------------------------------------
+
+stop_everything() {
+  stop_jobs
+  stop_sessions
+}
+
+# After this, a boot leaves the empty mountpoint and no writer on either tree.
+detach_copy() {
+  undo_fstab || die "cannot take the 4TB tree out of $FSTAB"
+  systemctl daemon-reload || die "daemon-reload failed"
+}
+
+# With -c, like the copy: by size and time alone, a file that differs only in
+# content would be skipped, and no rollback could ever be proven.
+need_room_for_changes() {
+  local stats="$STATE_DIR/rollback.stats" bytes files free need
+  run rsync -aHAXnc --numeric-ids --delete --exclude="/$MARKER_NAME" --stats --no-human-readable -- \
+    "$DEST/" "$PREMOVE/" > "$stats" 2>> "$LOG" || die "the rollback dry run failed"
+  bytes="$(awk -F: '/^Total transferred file size:/ { gsub(/[^0-9]/, "", $2); print $2 }' "$stats")"
+  files="$(awk '/^Number of created files:|^Number of regular files transferred:/ { sub(/.*: */, ""); sum += $1; n++ } END { if (n == 2) print sum }' "$stats")"
+  [[ "$bytes" =~ ^[0-9]+$ && "$files" =~ ^[0-9]+$ ]] || die "cannot read the size of the changes"
+  # A file takes whole blocks, and may need one more for its attributes. A full
+  # root disk could not take the state file either.
+  need=$((bytes + files * 8192 + ROLLBACK_HEADROOM))
+  free="$(free_bytes "$PREMOVE")" || die "cannot measure free space"
+  log "rollback copies $files files, $bytes bytes, needs $need bytes, root disk free $free bytes"
+  [ "$free" -ge "$need" ] || die "not enough space on the root disk for the changes"
+}
+
+# new_backup_dir: DISPLACED, or DISPLACED.N when an earlier try left files
+# there or the name is a link. Into the same directory, rsync would replace what that try kept.
+new_backup_dir() {
+  local dir="$DISPLACED" n=1
+  while [ -L "$dir" ] || { [ -e "$dir" ] && ! { real_directory "$dir" && is_empty "$dir"; }; }; do
+    n=$((n + 1))
+    dir="$DISPLACED.$n"
+  done
+  printf '%s\n' "$dir"
+}
+
+do_rollback() {
+  local backup expected
+  begin 2 "rollback: stop the writers"
+  stop_everything
+  finished
+  begin 4 "rollback: check that the tree is idle"
+  if is_mounted "$LIVE"; then no_open_files "$LIVE" || die "$LIVE is in use"; fi
+  unmount_live || die "cannot unmount $LIVE"
+  detach_copy
+  finished
+  begin 6 "rollback: copy the changes to $PREMOVE"
+  need_copy "$DEST" "$PREMOVE"
+  need_room_for_changes
+  expected="$(count_stores "$DEST")" || die "cannot count the object stores"
+  backup="$(new_backup_dir)"
+  log "replaced and deleted originals go to $backup"
+  need_state mirror=partial
+  need_copy "$DEST" "$PREMOVE"
+  run rsync -aHAXc --numeric-ids --delete --backup --backup-dir="$backup" --exclude="/$MARKER_NAME" -- \
+    "$DEST/" "$PREMOVE/" >> "$LOG" 2>&1 || die "the copy back failed"
+  "$SYNC" -f -- "$PREMOVE" || die "cannot flush the copy"
+  finished
+  begin 7 "rollback: prove the copy"
+  prove "$DEST" "$PREMOVE" "$expected"
+  need_state tree=premove phase=done mirror=clean
+}
+
+do_rollback_no_copy() {
+  begin 2 "rollback --no-copy: stop the writers"
+  stop_everything
+  # A dead disk can refuse a normal unmount.
+  if ! unmount_live; then umount -l -- "$LIVE" >> "$LOG" 2>&1 || die "cannot unmount $LIVE"; fi
+  ! is_mounted "$LIVE" || die "cannot unmount $LIVE"
+  detach_copy
+  need_state tree=premove phase=done
+}
+
+# --- recovery: decided by the parent, from the state on disk ----------------------------------------
+
+restore_and_report() { # restore_and_report <what happened>
+  local held="" stray
+  ( do_restore ) || {
+    set_status "$1 RESTORE INCOMPLETE: see $LOG, repair, then run repos-move resume."
+    return 1
+  }
+  load_state
+  if syncthing_held && syncthing_masked; then
+    held=" syncthing stays MASKED, also after a reboot: this vault is older than what the peers have, and syncthing would send it to them. Reconcile the vault with the peers, then as $OWNER: $SYNCTHING_RELEASE"
+  fi
+  for stray in "$LIVE".stray.*; do
+    [ ! -e "$stray" ] || held+=" Merge by hand: $stray"
+  done
+  set_status "$1 RESTORED: the original tree is back at $LIVE.$held"
+}
+
+# forward_and_report: the 4TB tree is the current one, so it goes back into use.
+forward_and_report() {
+  load_state
+  if set_state op=cutover tree=4tb writers=1 && ( do_forward ); then
+    report_forward "" "$1 The 4TB tree is mounted and in use. Nothing was lost."
+    return
+  fi
+  ( load_state; allow_login )
+  set_status "$1 The 4TB tree is current but NOT fully in service: see $LOG, repair, then run repos-move resume."
+  return 1
+}
+
+# plain_restore_is_safe: no writer can have touched the 4TB tree. After a reboot
+# fstab may have mounted it and services may have run, whatever writers= says.
+plain_restore_is_safe() {
+  [ "${S[tree]}" = premove ] || { [ "${S[writers]}" = 0 ] && [ "${S[boot]}" = "$(boot_id)" ]; }
+}
+
+no_copy_chosen() { [ "${S[op]}" = rollback ] && [ "${S[copy]}" = no ]; }
+
+recover() {
+  local why
+  trap '' TERM HUP INT QUIT
+  why="FAILED $MODE: $(cat -- "$STATE_DIR/last-error")."
+  load_state
+  if no_copy_chosen && [ "${S[tree]}" = 4tb ]; then
+    # The 4TB disk was given up on. Do not turn back to it: resume goes on.
+    ( allow_login )
+    set_status "$why rollback --no-copy did not finish: see $LOG, repair, then run repos-move resume."
+    return 1
+  fi
+  if [ "${S[op]}" = cutover ] && ! plain_restore_is_safe; then
+    log "writers may have used the 4TB tree: copy the changes back before the restore"
+    ( do_rollback )
+    load_state
+  fi
+  if plain_restore_is_safe; then
+    restore_and_report "$why"
+  else
+    forward_and_report "$why"
+  fi
+  return 1
+}
+
+# move <function>: a worker that changes the system. Failure recovers.
+move() {
+  supervise "$@" || { recover; return 1; }
+}
+
+restore_now() {
+  trap '' TERM HUP INT QUIT
+  load_state
+  restore_and_report "$1"
+}
+
+# --- modes ---------------------------------------------------------------------------------------------
+
+mode_preflight() {
+  need_idle
+  supervise do_preflight || { set_status "FAILED preflight: $(cat -- "$STATE_DIR/last-error")"; return 1; }
+  set_status "OK preflight: $(cat -- "$STATE_DIR/stores.count") object stores, $(tr -cd '\0' < "$STATE_DIR/fsck.known" | wc -c) already fail git fsck (see $LOG). Inventory: $STATE_DIR/inventory.txt"
+}
+
+mode_seed() {
+  need_idle
+  supervise do_seed || { set_status "FAILED seed: $(cat -- "$STATE_DIR/last-error")"; return 1; }
+  set_status "OK seed"
+}
+
+cutover_checks() {
+  need_original
+  need_preflight
+  [ -e "$STATE_DIR/seed.ok" ] || die "run repos-move seed first"
+  [ "${S[stranded]}" = 0 ] || die "$DEST may hold newer work: run repos-move seed for what to do"
+  need_units
+  need_copy "$LIVE" "$DEST"
+}
+
+mode_cutover() {
+  need_outside_user_slice
+  need_idle
+  supervise cutover_checks || { set_status "FAILED cutover before any change: $(cat -- "$STATE_DIR/last-error")"; return 1; }
+  # Left from an earlier move: they must not steer this restore.
+  rm -f -- "$STATE_DIR/premove.id" "$STATE_DIR/units.active"   # regenerable: steps 1 and 5 write them
+  set_status "RUNNING cutover"
+  need_state op=cutover step=0 phase=begin tree=premove writers=0 mirror=clean copy=yes syncthing=free
+  move do_cutover || return 1
+  report_forward "OK " "cutover: $LIVE is on the 4TB disk. The original is $PREMOVE."
+}
+
+mode_resume() {
+  need_outside_user_slice
+  case "${S[op]}" in
+    none|restored|complete) log "nothing to resume (${S[op]})"; return 0 ;;
+  esac
+  log "resume: ${S[op]} stopped at step ${S[step]} (${S[phase]}), current tree: ${S[tree]}"
+  if [ "${S[tree]}" = premove ]; then
+    restore_now "OK resume:"
+    return
+  fi
+  if no_copy_chosen; then
+    ignore_hangup
+    move do_rollback_no_copy || return 1
+    restore_now "OK resume, rollback --no-copy done:"
+    return
+  fi
+  if [ "${S[op]}" = rollback ]; then
+    move do_rollback || return 1
+    restore_now "OK resume, rollback done:"
+    return
+  fi
+  # A boot since the last state write may have mounted the copy and started
+  # services on it. Every state write stamps the boot, so remember that now.
+  [ "${S[boot]}" = "$(boot_id)" ] || need_state writers=1
+  move do_forward || return 1
+  report_forward "OK " "resume: $LIVE is on the 4TB disk. The original is $PREMOVE."
+}
+
+rollback_checks() {
+  has_id "$PREMOVE" "$STATE_DIR/premove.id" || die "$PREMOVE is not there, or is not the original"
+  ! fstab_awk foreign || die "$FSTAB has another entry for $LIVE: take it out first"
+  [ "$1" = no-copy ] || { need_disk; live_is_4tb || die "$LIVE is not the 4TB tree"; }
+}
+
+mode_rollback() {
+  local copy="$1" answer=""
+  need_outside_user_slice
+  case "${S[op]}" in
+    complete|degraded) ;;
+    cutover|rollback)
+      [ "$copy" = no-copy ] && [ "${S[tree]}" = 4tb ] || die "an earlier run was interrupted: run repos-move resume" ;;
+    *) die "nothing to roll back (${S[op]})" ;;
+  esac
+  supervise rollback_checks "$copy" || { set_status "FAILED rollback before any change: $(cat -- "$STATE_DIR/last-error")"; return 1; }
+  if [ "$copy" = no-copy ]; then
+    echo "This restores $PREMOVE as it is. Work done under $LIVE since the cutover is LOST unless pushed."
+    [ "${S[mirror]}" != partial ] ||
+      echo "An earlier rollback was cut short: $PREMOVE is part old, part new. Its replaced files are in $DISPLACED*."
+    echo "Type LOSE WORK to go on:"
+    IFS= read -r answer || answer=""
+    [ "$answer" = "LOSE WORK" ] || die "not confirmed, nothing changed"
+    ignore_hangup
+  fi
+  set_status "RUNNING rollback"
+  case "${S[op]}" in
+    complete|degraded) record_running keep || die "cannot record what is running" ;;
+  esac
+  # The choice goes on disk before anything stops, so resume keeps to it.
+  if [ "$copy" = no-copy ]; then
+    need_state op=rollback step=0 phase=begin copy=no syncthing=held stranded=1
+  else
+    need_state op=rollback step=0 phase=begin copy=yes
+  fi
+  if [ "$copy" = no-copy ]; then move do_rollback_no_copy; else move do_rollback; fi || return 1
+  restore_now "OK rollback:"
+}
+
+mode_verify() {
+  local bad=0 unit name state policy
+  check() { local what="$1"; shift; if "$@" > /dev/null 2>&1; then log "ok   $what"; else log "FAIL $what"; bad=$((bad + 1)); fi; }
+  check "the move is complete" [ "${S[op]}/${S[tree]}" = complete/4tb ]
+  check "$DISK is mounted from $DISK_DEVICE" [ "$(mount_source "$DISK")" = "$DISK_DEVICE" ]
+  check "$LIVE is mounted from $LIVE_SOURCE" [ "$(mount_source "$LIVE")" = "$LIVE_SOURCE" ]
+  check "$LIVE and $DEST are one directory" same_directory "$LIVE" "$DEST"
+  check "$DEST carries the marker of this move" has_id "$DEST" "$DEST_ID"
+  check "$LIVE/$MARKER_NAME exists" [ -f "$LIVE/$MARKER_NAME" ]
+  check "$LIVE has mode 0750" [ "$(stat -c %a -- "$LIVE")" = 750 ]
+  check "$FSTAB has the bind line, with nofail" fstab_awk ours
+  check "$CRYPTTAB has nofail" awk '$1 == "4tb" && ("," $4 ",") ~ /,nofail,/ { ok = 1 } END { exit !ok }' "$CRYPTTAB"
+  check "$LIVE/$VAULT/.stfolder exists" [ -d "$LIVE/$VAULT/.stfolder" ]
+  for unit in repos-mounted.service cron.service docker.service "user@$OWNER_UID.service"; do
+    check "$unit is active" is_active "$unit"
+  done
+  for unit in "${OWNER_SERVICES[@]}"; do check "$unit is active (user)" user_is_active "$unit"; done
+  check "the container list of the cutover exists" [ -f "$STATE_DIR/containers" ]
+  while IFS= read -r name; do
+    state="" policy=""
+    read -r state policy < <(docker inspect -f '{{.State.Running}} {{.HostConfig.RestartPolicy.Name}}' "$name" 2>/dev/null)
+    if [ "$state" = false ] && [ "$policy" = no ]; then log "note container $name is stopped and has no restart policy"; continue; fi
+    check "container $name is running" [ "$state" = true ]
+  done < <(cat -- "$STATE_DIR/containers" 2>/dev/null)
+  [ "$bad" = 0 ] || { set_status "FAILED verify: $bad checks failed"; return 1; }
+  set_status "OK verify"
+}
+
+main() {
+  local copy=copy
+  case "${1:-}" in -h|--help) usage; exit 0 ;; esac
+  MODE="${1:-}"
+  case "$MODE" in
+    preflight|seed|cutover|resume|verify) [ $# = 1 ] || { usage >&2; exit 2; } ;;
+    rollback)
+      if [ $# = 2 ] && [ "$2" = --no-copy ]; then copy=no-copy; elif [ $# != 1 ]; then usage >&2; exit 2; fi ;;
+    *) usage >&2; exit 2 ;;
+  esac
+  enter_world
+  set_paths
+  cd / || refuse "cannot enter /"
+  mkdir -p -- "$STATE_DIR" "$(dirname -- "$LOG")" && chmod 0700 -- "$STATE_DIR" || refuse "cannot create $STATE_DIR"
+  exec 9>> "$STATE_DIR/lock" || refuse "cannot open the lock"
+  flock -n 9 || refuse "another repos-move runs, or a copy it started is still running"
+  printf '%s\n' "$$" > "$STATE_DIR/pid"
+  trap parent_signal TERM HUP INT QUIT
+  trap '' PIPE   # a closed terminal must not end the run
+  list_guards
+  load_state
+  log "=== $MODE ==="
+  case "$MODE" in
+    rollback) mode_rollback "$copy" ;;
+    *) "mode_$MODE" ;;
+  esac
+}
+
+main "$@"

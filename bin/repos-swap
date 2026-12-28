@@ -1,0 +1,80 @@
+#!/bin/bash
+# repos-swap: the cutover of repos-move without ending a session.
+#
+# Needs a copy that `repos-move cutover` or its proof already compared by
+# checksum. Copies what changed since, sets the original aside with a rename
+# (programs may keep files open across it), mounts the 4TB copy in its place,
+# then copies what was written to the original during the swap. Only docker, cron
+# and the services of the owner stop, for the length of one rsync. A failure
+# before the mount is in use puts the original back. Nothing here stops a login.
+set -u
+here="$(dirname -- "$(realpath -- "$0")")"
+# shellcheck source=/dev/null
+. <(sed '$d' "$here/repos-move")
+
+sync_copy() { # sync_copy <from> [rsync options]
+  local from="$1"; shift
+  run rsync -aHAX --numeric-ids "--exclude=/$MARKER_NAME" "$@" -- "$from/" "$DEST/" >> "$LOG" 2>&1
+  local rc=$?
+  [ "$rc" = 0 ] || [ "$rc" = 24 ]   # 24: a file vanished, sessions are running
+}
+
+do_swap() {
+  local unit
+  begin 1 "copy what changed, everything runs"
+  need_copy "$LIVE" "$DEST"
+  record_running && install_guards || die "cannot prepare"
+  sync_copy "$LIVE" --delete || die "the copy failed"
+  printf 'mounted at %s by repos-swap\n' "$LIVE" | write_file "$DEST/$MARKER_NAME" 0444 || die "cannot write the marker"
+
+  begin 2 "stop cron, docker and the services of $OWNER"
+  stop_jobs
+  for unit in "${OWNER_SERVICES[@]}"; do user_systemctl stop "$unit" >> "$LOG" 2>&1 || die "cannot stop $unit"; done
+
+  begin 3 "copy the last changes"
+  sync_copy "$LIVE" --delete || die "the last copy failed"
+  "$SYNC" -f -- "$DEST" || die "cannot flush the copy"
+
+  begin 4 "swap"
+  tree_id "$LIVE" | write_file "$STATE_DIR/premove.id" 0600 || die "cannot record the identity of $LIVE"
+  need_state tree=4tb   # before fstab: from there on, a boot mounts the copy
+  tab_add fstab "$FSTAB" && tab_add crypttab "$CRYPTTAB" || die "cannot edit fstab or crypttab"
+  systemctl daemon-reload || die "daemon-reload failed"
+  mv --no-copy -T -- "$LIVE" "$PREMOVE" || die "cannot rename $LIVE"
+  mkdir -m 0755 -- "$LIVE" && chattr +i -- "$LIVE" || die "cannot create the mountpoint"
+  systemctl start home-saidler-repos.mount >> "$LOG" 2>&1 && live_is_4tb || die "cannot mount $LIVE"
+  need_state writers=1   # in use from here on: never restored without a copy back
+
+  begin 5 "copy what was written to the original during the swap"
+  sync_copy "$PREMOVE" --update --itemize-changes || die "the catch-up copy failed: run it again by hand"
+  systemctl start repos-mounted.service >> "$LOG" 2>&1 && is_active repos-mounted.service || die "repos-mounted.service failed"
+  start_writers
+}
+
+[ $# = 0 ] || { echo "usage: repos-swap" >&2; exit 2; }
+MODE=cutover
+enter_world
+set_paths
+cd / || refuse "cannot enter /"
+exec 9>> "$STATE_DIR/lock" && flock -n 9 || refuse "another repos-move runs"
+trap '' PIPE HUP TERM INT
+list_guards
+load_state
+log "=== swap ==="
+need_idle
+( cutover_checks ) || { set_status "FAILED swap before any change: $(cat -- "$STATE_DIR/last-error")"; exit 1; }
+rm -f -- "$STATE_DIR/premove.id" "$STATE_DIR/units.active"   # regenerable: do_swap writes them
+set_status "RUNNING swap"
+need_state op=cutover step=0 phase=begin tree=premove writers=0 mirror=clean copy=yes syncthing=free
+if ( do_swap ); then
+  report_forward "OK " "swap: $LIVE is on the 4TB disk. The original is $PREMOVE."
+  exit
+fi
+why="$(cat -- "$STATE_DIR/last-error")"
+load_state
+if [ "${S[writers]}" = 0 ]; then
+  restore_and_report "FAILED swap: $why."
+else
+  set_status "FAILED after the swap: $why. The 4TB tree is mounted and in use. Look at $LOG."
+fi
+exit 1
