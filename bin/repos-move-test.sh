@@ -29,8 +29,12 @@ die() { echo "repos-move-test: $*" >&2; exit 1; }
 if [ -z "${RM_TEST_SCRATCH:-}" ]; then
   RM_TEST_SCRATCH="$(realpath "$(mktemp -d "${TMPDIR:-/tmp}/repos-move-test.XXXXXX")")" || exit 1
   export RM_TEST_SCRATCH
-  unshare -rmpf --mount-proc --kill-child bash "$0" "$@"
-  rc=$?
+  unshare -rmpf --mount-proc --kill-child bash "$0" "$@" &
+  namespace=$!
+  # unshare holds TERM back, and the whole namespace ends with it.
+  trap 'kill -KILL "$namespace" 2>/dev/null' TERM INT HUP
+  wait "$namespace"; rc=$?
+  wait "$namespace" 2>/dev/null
   rm -rf -- "${RM_TEST_SCRATCH:?}"   # regenerable: this run's own mktemp fixtures
   exit "$rc"
 fi
@@ -96,6 +100,8 @@ while read -r action pattern; do
     kill) power_loss ;;
     kill-after) after=kill ;;
     term) kill -TERM "$(cat "$T/root/repos-move/pid")"; sleep 0.3 ;;
+    hup) kill -HUP "$(cat "$T/root/repos-move/pid")"; sleep 0.3 ;;
+    vault-gone) rmdir "$LIVE/scottidler/obsidian/.stfolder" 2>/dev/null ;;
     warn) echo "lsof: WARNING: can't opendir($LIVE.premove/x): Input/output error" >&2 ;;
   esac
 done < <(cat "$sim/ctl")
@@ -174,7 +180,7 @@ case "$name" in
         esac
         finish 0 ;;
       show) if masked system "$3"; then echo masked; else echo loaded; fi ;;
-      mask) mkdir -p "$T/$where"; ln -s /dev/null "$T/$where/$unit"; finish $? ;;
+      mask) mkdir -p "$T/$where"; ln -sfn /dev/null "$T/$where/$unit"; finish $? ;;
       unmask) [ ! -L "$T/$where/$unit" ] || unlink "${T:?}/${where:?}/${unit:?}"; finish 0 ;;
       daemon-reload) finish 0 ;;
       *) echo "systemctl stub: $*" >&2; exit 98 ;;
@@ -268,7 +274,7 @@ fresh() { # fresh [tmpfs options]
   detach "$LIVE"; detach "$DISK"; detach "$T"
   mount -t tmpfs -o size=2G tmpfs "$T" || die "cannot mount the scratch root"
   mkdir -p "$T"/{bin,sim/{system,user,containers,known},etc/systemd/{system,user},root,var/log,run} \
-    "$T/home/saidler/.local/bin" "$DISK" "$T/proc/self" "$T/proc/sys/kernel/random" "$T/sys/fs/cgroup"
+    "$T/home/saidler/.local/bin" "$DISK" "$T/proc/self" "$T/proc/sys/kernel/random" "$T/proc/sys/vm" "$T/sys/fs/cgroup"
   : > "$T/.repos-move-test-root"
   for name in systemctl umount chattr lsattr docker smartctl lsblk setpriv lsof rsync mv rmdir; do
     ln -s "$W/stubs/stub" "$T/bin/$name"
@@ -414,6 +420,7 @@ fresh; touch "$T/sim/disk-failing"; preflight_refuses 'SMART failure' 'no SMART 
 fresh size=1G; preflight_refuses 'no room for tree plus 40G' 'not enough space'
 fresh; umount "$DISK"; preflight_refuses 'disk not mounted' 'is not a mount from'
 fresh; touch "$LIVE/$MARKER"; preflight_refuses 'a marker in the source' 'holds the marker'
+fresh; echo mine > "$LIVE/$MARKER.repos-move.tmp"; preflight_refuses 'a file at the temporary name of the marker' 'in the way of the marker'
 fresh; mkdir "$PREMOVE"; preflight_refuses 'an old premove' 'already exists'
 fresh; printf '\n/x %s none bind 0 0\n' "$LIVE" >> "$T/etc/fstab"; preflight_refuses 'another fstab entry' 'another entry'
 fresh; mv "$LIVE" "$W/away1"; mkdir "$LIVE"; preflight_refuses 'an empty source' 'source is empty'
@@ -448,6 +455,7 @@ eq 'cutover: the original is untouched at premove' "$SNAP" "$(snap "$PREMOVE")"
 eq 'cutover: mode 0750 on the mounted tree' 750 "$(stat -c %a "$LIVE")"
 eq 'cutover: a file that is not in the source is gone from the copy' no "$(yes_if test -e "$DEST/stale")"
 eq 'cutover: marker on the 4TB tree only' 'yes no' "$(yes_if test -f "$LIVE/$MARKER") $(yes_if test -e "$PREMOVE/$MARKER")"
+eq 'cutover: the page cache is dropped before the proof' 1 "$(cat "$T/proc/sys/vm/drop_caches")"
 eq 'cutover: the empty mountpoint is immutable' "$LIVE" "$(cat "$T/sim/immutable")"
 eq 'cutover: fstab gains exactly one line' "> $DEST $LIVE none bind,nofail,x-systemd.requires-mounts-for=$DISK 0 0" \
   "$(diff <(cat "$W/fstab.before"; echo) "$T/etc/fstab" | grep '^[<>]')"
@@ -488,7 +496,15 @@ unlink "$T/sim/containers/caddy"; verify_fails 'a container is down' 'container 
 unlink "$T/sim/user/borg.service"; verify_fails 'borg is down' borg; touch "$T/sim/user/borg.service"
 unlink "$T/sim/containers/once"; rm_ verify
 eq 'verify: a stopped container without a restart policy is a note' 0 "$?"
+mv "$STATE_DIR/containers" "$W/m"; verify_fails 'the container list is missing' 'container list'; mv "$W/m" "$STATE_DIR/containers"
+sed -i "s|^$DEST $LIVE none bind,nofail,|$DEST  $LIVE none bind,|" "$T/etc/fstab"; verify_fails 'fstab lost nofail' 'with nofail'
 umount "$LIVE"; verify_fails 'the tree is not mounted' 'is mounted from'
+
+echo "=== the state file and the usage text ==="
+sed -i /^tree=/d "$STATE_DIR/state"; rm_ resume
+eq 'state file without a key: refused' '1 yes' "$? $(yes_if grep -q 'lacks the key tree' "$T/sim/out")"
+eq 'usage: a systemd-run line with --collect for each mode that needs one, --pty for --no-copy' '4 1' \
+  "$("$RM" --help | grep -c 'systemd-run --collect .*repos-move/repos-move') $("$RM" --help | grep -c 'systemd-run --collect --pty .*rollback --no-copy$')"
 
 echo "=== the installed check and alert ==="
 check="$T/usr/local/lib/repos-move/repos-mounted-check"
@@ -525,6 +541,10 @@ restored 'broken store'
 ready; new_repo "$LIVE/org/late"; SNAP="$(snap "$LIVE")"; rm_ cutover; rc=$?
 eq 'a repo added after preflight: exit 1 before the rename' '1 yes 0' "$rc $(status_has 'number of repos changed') $(calls 'mv --no-copy')"
 restored 'added repo'
+ready; mkdir "$DEST/below"; mount -t tmpfs tmpfs "$DEST/below"; echo precious > "$DEST/below/precious"; rm_ cutover; rc=$?
+eq 'a mount below the copy: refused before any change, --delete does not reach it' '1 yes precious' \
+  "$rc $(status_has 'something is mounted below') $(cat "$DEST/below/precious")"
+umount "$DEST/below"
 }
 
 test_busy() {
@@ -548,9 +568,9 @@ restored 'cron child'
 
 test_steps() {
 echo "=== a failure in each step from 5 to 9 restores the original ==="
-fails_at() { # fails_at <label> <ctl line> <step>
+fails_at() { # fails_at <label> <ctl line> <step> [<status>]
   ready; ctl "$2"; rm_ cutover; local rc=$?
-  eq "$1: exit 1, status says restored" '1 yes' "$rc $(status_has 'RESTORED: the original tree is back')"
+  eq "$1: exit 1, status says restored" '1 yes' "$rc $(status_has "${4:-RESTORED: the original tree is back}")"
   eq "$1: it was step $3" "$3" "$(sed -n 's/.* step \([0-9]\): .*/\1/p' "$LOG" | sort -n | tail -n 1)"
 }
 fails_at 'step 5, rename' 'fail-once mv --no-copy*' 5; restored 'step 5, rename'
@@ -565,18 +585,33 @@ fails_at 'step 8, check' 'fail systemctl start repos-mounted.service' 8; restore
 : > "$T/sim/ctl"; rm_ seed && rm_ cutover
 eq 'after a restore, seed and cutover work' '0 /dev/mapper/4tb[/repos]' "$? $(mounted)"
 
-# In step 9 services already write to the 4TB tree. The original comes back with
-# that work, and what the work replaced is kept.
-fails_at 'step 9, cron' 'fail-once systemctl start cron.service' 9
-eq 'step 9, cron: the original directory is back' "$(cut -d: -f2 "$STATE_DIR/premove.id") no" "$(stat -c %i "$LIVE") $(yes_if test -e "$PREMOVE")"
-eq 'step 9, cron: work done meanwhile is there' '2 edited' "$(grep -c work "$VAULT/written-by-borg") $(cat "$VAULT/note.md")"
-eq 'step 9, cron: the replaced original is kept' original "$(cat "$DISPLACED/scottidler/obsidian/note.md")"
-eq 'step 9, cron: no marker, no guard, fstab as before' 'no 0 yes' "$(yes_if test -e "$LIVE/$MARKER") $(guards) $(yes_if cmp "$T/etc/fstab" "$W/fstab.before")"
-eq 'step 9, cron: everything runs again' "$ALL_ACTIVE" "$(active)"
+# In step 9 the copy is proven and mounted. A service that does not start is
+# reported and does not undo the move.
+for unit in docker.service cron.service user@1000.service; do
+  ready; ctl "fail systemctl start $unit"; rm_ cutover; rc=$?
+  eq "step 9, $unit does not start: failure, named in the status" '1 yes' "$rc $(yes_if grep -q "^DEGRADED .*$unit" "$STATE_DIR/status")"
+  eq "step 9, $unit does not start: the 4TB tree stays, the original is untouched" "/dev/mapper/4tb[/repos] degraded 4tb $SNAP" \
+    "$(mounted) $(state op) $(state tree) $(snap "$PREMOVE")"
+  rm_ verify; eq "step 9, $unit does not start: verify fails" 1 "$?"
+  : > "$T/sim/ctl"; rm_ resume; rc=$?; rm_ verify
+  eq "step 9, $unit does not start: resume finishes, verify passes" '0 0 complete' "$rc $? $(state op)"
+done
 ready; ctl 'fail systemctl --user start borg.service'; rm_ cutover
-eq 'step 9, borg does not start: logged, the move stays' '0 yes' "$? $(yes_if grep -q 'cannot start borg.service' "$LOG")"
-fails_at 'step 9, sessions' 'fail-once systemctl start user@1000.service' 9
-eq 'step 9, sessions: everything runs again' "$ALL_ACTIVE" "$(active)"
+eq 'step 9, borg does not start: failure, the move stays' '1 yes degraded' "$? $(yes_if grep -q 'cannot start borg.service' "$LOG") $(state op)"
+rm_ rollback
+eq 'step 9, degraded: a rollback is possible' '1 premove' "$? $(state tree)"
+
+# Only a missing vault undoes the move here. Services may already have written to
+# the 4TB tree, so the original comes back with that work, and what the work
+# replaced is kept.
+fails_at 'step 9, vault' 'vault-gone systemctl start user@1000.service' 9 'RESTORE INCOMPLETE'
+eq 'step 9, vault: the original directory is back' "$(cut -d: -f2 "$STATE_DIR/premove.id") no" "$(stat -c %i "$LIVE") $(yes_if test -e "$PREMOVE")"
+eq 'step 9, vault: work done meanwhile is there' '2 edited' "$(grep -c work "$VAULT/written-by-borg") $(cat "$VAULT/note.md")"
+eq 'step 9, vault: the replaced original is kept' original "$(cat "$DISPLACED/scottidler/obsidian/note.md")"
+eq 'step 9, vault: no marker, fstab as before' 'no yes' "$(yes_if test -e "$LIVE/$MARKER") $(yes_if cmp "$T/etc/fstab" "$W/fstab.before")"
+eq 'step 9, vault: syncthing stays masked without its vault' 'yes no' "$(yes_if test -L "$T/etc/systemd/user/syncthing.service") $(yes_if test -e "$T/sim/user/syncthing.service")"
+: > "$T/sim/ctl"; mkdir "$VAULT/.stfolder"; rm_ resume
+eq 'step 9, vault: resume finishes once the vault is back' "0 0 $ALL_ACTIVE" "$? $(guards) $(active)"
 }
 
 test_signals() {
@@ -601,6 +636,15 @@ eq 'rename back fails: login works, syncthing, docker and cron stay down' 'user@
 : > "$T/sim/ctl"; rm_ resume; rc=$?
 eq 'rename back fails: resume finishes' 0 "$rc"
 restored 'rename back fails, resumed'
+# The check fails after the mount, and the unmount fails too. The login that is
+# allowed then starts borg on the 4TB tree.
+ready; ctl 'fail systemctl start repos-mounted.service' 'fail umount *'; rm_ cutover; rc=$?
+eq 'restore fails with the 4TB tree mounted: the state records writers before the login' '1 4tb 1 yes' \
+  "$rc $(state tree) $(state writers) $(yes_if test -e "$T/sim/system/user@1000.service")"
+echo late > "$LIVE/work"
+ctl 'fail systemctl start repos-mounted.service'; rm_ resume; rc=$?
+eq 'restore fails with the 4TB tree mounted, then resume fails: the work of the login survives' '1  late restored' \
+  "$rc $(mounted) $(cat "$LIVE/work") $(state op)"
 }
 
 test_resume() {
@@ -613,6 +657,9 @@ killed_at 'kill in step 3' 'kill systemctl stop user@1000.service'; rm_ resume; 
 killed_at 'kill between the rename and the next state write' 'kill-after mv --no-copy*'
 eq 'kill after the rename: the state names the original' 'premove no' "$(state tree) $(yes_if test -e "$LIVE")"
 rm_ resume; restored 'kill after the rename'
+killed_at 'power loss after the rename' 'kill-after mv --no-copy*'; mkdir "$LIVE"; reboot; echo stray > "$LIVE/new"; rm_ resume
+eq 'power loss after the rename: files created at boot are set aside and named' '0 stray yes' "$? $(cat "$LIVE.stray.1/new") $(status_has "Merge by hand: $LIVE.stray.1")"
+restored 'power loss after the rename'
 killed_at 'kill in the final copy' 'kill rsync *--delete -- *'; rm_ resume; restored 'kill in the final copy'
 killed_at 'power loss in the proof' 'kill rsync *nc -i*'; reboot
 eq 'power loss in the proof: docker stays down, nothing is mounted' 'no ' "$(yes_if test -e "$T/sim/system/docker.service") $(mounted)"
@@ -659,7 +706,33 @@ cat "$W/fstab.before" > "$W/want"; printf '\n# mine\n' >> "$W/want"
 eq 'rollback: an fstab edit made since survives' yes "$(yes_if cmp "$W/want" "$T/etc/fstab")"
 eq 'rollback: crypttab, guards and services as before' "yes 0 $ALL_ACTIVE" "$(yes_if cmp "$T/etc/crypttab" "$W/crypttab.before") $(guards) $(active)"
 
-moved; truncate -s 1P "$LIVE/huge"; before="$(snap "$PREMOVE")"; rm_ rollback; rc=$?
+moved; sed -i "s|^$DEST $LIVE none bind,|$DEST\t$LIVE/  none  noatime,bind,|" "$T/etc/fstab"; rm_ verify
+eq 'fstab line spaced anew, with an option: verify passes' 0 "$?"
+rm_ rollback; rc=$?; echo newer > "$LIVE/new"; reboot
+eq 'fstab line spaced anew: the rollback takes it out, a boot mounts nothing' '0  newer' "$rc $(mounted) $(cat "$LIVE/new")"
+moved; echo "/other $LIVE none bind 0 0" >> "$T/etc/fstab"; rm_ rollback; rc=$?
+eq 'another fstab entry for the tree: rollback refused before any change' "1 yes $ALL_ACTIVE" "$rc $(status_has 'has another entry') $(active | sed 's/repos-mounted.service //')"
+
+moved; touch -r "$LIVE/org/upstream/file" "$W/when"; echo ONE > "$LIVE/org/upstream/file"; touch -r "$W/when" "$LIVE/org/upstream/file"; rm_ rollback
+eq 'rollback: a change with the same size and mtime comes along' '0 ONE' "$? $(cat "$LIVE/org/upstream/file")"
+moved; mkdir "$T/elsewhere"; ln -s "$T/elsewhere" "$DISPLACED"; echo changed > "$LIVE/org/upstream/file"; rm_ rollback
+eq 'rollback: a link at the backup path is not used' '0 0 one' "$? $(find "$T/elsewhere" -mindepth 1 | wc -l) $(cat "$DISPLACED.2/org/upstream/file")"
+moved; before="$(snap "$PREMOVE")"; mkdir "$W/emptied"; find "$DEST" -mindepth 1 -maxdepth 1 ! -name "$MARKER" -exec mv -t "$W/emptied" {} +; rm_ rollback; rc=$?
+eq 'rollback: a 4TB tree that holds only the marker counts as empty' "1 yes $before" "$rc $(status_has 'source is empty') $(snap "$PREMOVE")"
+
+# Room for the bytes, but not for the blocks of many small files.
+moved; mkdir "$LIVE/many"; for n in $(seq 2000); do echo > "$LIVE/many/$n"; done
+fallocate -l $(( $(df -B1 --output=avail "$T" | tail -n 1) - 1024 * 1024 * 1024 - 8 * 1024 * 1024 )) "$T/ballast"; rm_ rollback; rc=$?
+eq 'rollback: small files count as whole blocks' '1 yes no' "$rc $(status_has 'not enough space on the root disk') $(yes_if test -e "$PREMOVE/many")"
+
+# The copy fails, and then the way forward too.
+moved; ctl 'fail rsync *--backup-dir*' 'fail systemctl start home-saidler-repos.mount'; rm_ rollback; rc=$?
+eq 'rollback and recovery fail: login works, docker, cron and syncthing stay down' '1 4tb user@1000.service' \
+  "$rc $(state tree) $(active | tr ' ' '\n' | grep -E 'user@|syncthing|docker.service|cron.service')"
+: > "$T/sim/ctl"; rm_ resume; rc=$?; rm_ verify
+eq 'rollback and recovery fail: resume puts the 4TB tree back in service' '0 0' "$rc $?"
+
+moved; truncate -s 3G "$LIVE/huge"; before="$(snap "$PREMOVE")"; rm_ rollback; rc=$?
 eq 'rollback without room: aborts' '1 yes' "$rc $(status_has 'not enough space on the root disk')"
 eq 'rollback without room: nothing written' "$before no" "$(snap "$PREMOVE") $(yes_if test -e "$DISPLACED")"
 eq 'rollback without room: the 4TB tree is back in service' '/dev/mapper/4tb[/repos] complete 4tb' "$(mounted) $(state op) $(state tree)"
@@ -688,9 +761,47 @@ eq 'no-copy, not confirmed: nothing changes' '1 /dev/mapper/4tb[/repos] complete
 echo 'LOSE WORK' | rm_ rollback --no-copy; rc=$?
 eq 'no-copy: says that work is lost' yes "$(yes_if grep -q 'is LOST unless pushed' "$T/sim/out")"
 eq 'no-copy: exit 0, the original as it was' '0  one' "$rc $(mounted) $(cat "$LIVE/org/upstream/file")"
-eq 'no-copy: services run' "$ALL_ACTIVE" "$(active)"
+WITHOUT_SYNCTHING="${ALL_ACTIVE/syncthing.service /}"
+held() { echo "$(yes_if test -L "$T/etc/systemd/user/syncthing.service") $(yes_if test -e "$T/sim/user/syncthing.service") $(state syncthing)"; }
+eq 'no-copy: services run, but not syncthing' "$WITHOUT_SYNCTHING yes no held" "$(active) $(held)"
+release='systemctl --global unmask syncthing.service'
+eq 'no-copy: the status says why and names the command that releases syncthing' 'yes yes' \
+  "$(status_has 'syncthing stays MASKED') $(status_has "sudo $release && systemctl --user daemon-reload && systemctl --user start syncthing.service")"
+reboot; eq 'no-copy: syncthing stays masked across a boot' 'yes no held' "$(held)"
+rm_ resume; eq 'no-copy: a later resume does not release syncthing' '0 yes no held' "$? $(held)"
+rm_ preflight; eq 'no-copy: preflight refuses while syncthing is held' '1 yes yes no held' "$? $(status_has 'syncthing is held') $(held)"
+rm_ cutover; eq 'no-copy: a cutover does not release syncthing' '1 yes no held' "$? $(held)"
+"$T"/bin/systemctl --global unmask syncthing.service; "$T"/bin/systemctl --user start syncthing.service
 rm_ preflight; rm_ seed
 eq 'no-copy: a later seed does not overwrite the newer 4TB tree' '1 newer' "$? $(cat "$DEST/org/upstream/file")"
+mv "$DEST" "$DISK/kept"; rm_ seed && rm_ cutover
+eq 'no-copy: after the release and a new copy, a cutover works and syncthing runs' '0 no yes free' "$? $(held)"
+
+moved; ctl 'kill systemctl stop user@1000.service'; echo 'LOSE WORK' | rm_ rollback --no-copy
+eq 'no-copy, killed: the choice is on disk' '137 rollback no held' "$? $(state op) $(state copy) $(state syncthing)"
+: > "$T/sim/ctl"; detach "$LIVE"; detach "$DISK"; rm_ resume
+eq 'no-copy, killed, disk dead: resume finishes it, syncthing stays masked' "0 restored one $WITHOUT_SYNCTHING yes no held" \
+  "$? $(state op) $(cat "$LIVE/org/upstream/file") $(active) $(held)"
+moved; ctl 'hup systemctl stop user-1000.slice'; echo 'LOSE WORK' | rm_ rollback --no-copy
+eq 'no-copy: a hangup when the sessions end does not stop it' '0 restored' "$? $(state op)"
+moved; ctl 'fail systemctl daemon-reload'; echo 'LOSE WORK' | rm_ rollback --no-copy
+eq 'no-copy fails: not turned back to the 4TB tree, login works, syncthing stays masked' '1 yes rollback no yes yes no held' \
+  "$? $(status_has 'rollback --no-copy did not finish') $(state op) $(state copy) $(yes_if test -e "$T/sim/system/user@1000.service") $(held)"
+: > "$T/sim/ctl"; ctl 'fail systemctl start docker.service'; rm_ resume
+eq 'no-copy, incomplete restore: syncthing stays masked' '1 restore yes no held' "$? $(state op) $(held)"
+: > "$T/sim/ctl"; rm_ resume
+eq 'no-copy, incomplete restore, then resume: syncthing stays masked' '0 restored yes no held' "$? $(state op) $(held)"
+
+# A boot without the 4TB disk: the guards hold docker, borg, cortex and syncthing down.
+moved; detach "$LIVE"; detach "$DISK"; reboot
+eq 'no-copy, disk dead at boot: the guards held the services down' 'anacron.timer cron.service docker.socket user@1000.service ' "$(active)"
+echo 'LOSE WORK' | rm_ rollback --no-copy
+eq 'no-copy, disk dead at boot: what ran at the cutover runs again' "0 $WITHOUT_SYNCTHING caddy once" "$? $(active) $(find "$T/sim/containers" -type f -printf '%f\n' | sort | xargs)"
+
+moved; echo newer > "$LIVE/org/upstream/file"; ctl 'fail rsync *nc -i*'; rm_ rollback; : > "$T/sim/ctl"
+eq 'partial rollback: still recorded with the 4TB tree back in service' 'partial complete' "$(state mirror) $(state op)"
+echo 'LOSE WORK' | rm_ rollback --no-copy
+eq 'partial rollback, then no-copy: warns that the original is part old, part new' '0 yes' "$? $(yes_if grep -q 'part old, part new' "$T/sim/out")"
 }
 
 test_lock() {

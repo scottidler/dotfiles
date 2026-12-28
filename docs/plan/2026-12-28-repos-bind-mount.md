@@ -57,7 +57,7 @@
 ### Data Model
 
 - Paths are unchanged, so absolute worktree pointers and the 150 `target` symlinks stay valid.
-- State file `/root/repos-move/state`: last completed step, and which tree is authoritative (`premove | 4tb`). Lives outside both trees.
+- State file `/root/repos-move/state`: last completed step, which tree is authoritative (`premove | 4tb`), whether writers may have touched the 4TB tree, whether a rollback is `--no-copy`, whether the original is a partial copy, and whether `syncthing` is held. Lives outside both trees. A state file that lacks a key is refused.
 
 ### API Design
 
@@ -67,7 +67,7 @@
 - `preflight`: SMART health of both disks; 4TB free space at least tree size plus 40G; inventory (dirty, unpushed, stashed, per worktree, expected repo count) to `/root/repos-move/`. It fails if `git` refuses any repo.
 - `seed`: `rsync -aHAX --numeric-ids` while everything runs. No `--delete`, no excludes.
 - `cutover`: order below.
-- `resume`: reads the state file and either finishes or restores.
+- `resume`: reads the state file and finishes the move, finishes the rollback that was chosen (`--no-copy` included), or restores. After a cutover whose services did not all start, it starts them again.
 - `verify`: mount source, inode identity, marker, services, containers.
 - `rollback`: below.
 
@@ -85,21 +85,25 @@
    - `git fsck` passes on every object store (not worktrees, whose absolute pointers are dead until the mount), and the count equals the `preflight` count.
    - `lsof` on `repos.premove` is still empty.
 8. Write the marker, edit `fstab` and `crypttab` (backups kept), `daemon-reload`, mount, start `repos-mounted.service`.
-9. Unmask and start `user@1000`; check the vault's `.stfolder`; only then unmask and start `syncthing`; start `docker` and `cron`.
+9. Unmask and start `user@1000`; check the vault's `.stfolder`; only then unmask and start `syncthing`; start `docker` and `cron`. A service that does not start is logged and named in the status, and the run returns failure. It does not undo the move: the copy is proven and mounted by then. Repair the service, then `resume` starts what is missing and `verify` confirms it. A missing vault still undoes the move.
 
-It runs as `sudo systemd-run --unit=repos-cutover /root/repos-move/repos-move cutover`, with a root console held open on the machine.
+It runs under `systemd-run` (exact lines in the runbook), with a root console held open on the machine.
 
 ### Restore on failure
 
-- Any failed step: unmount if mounted, `chattr -i`, `rmdir /home/saidler/repos`, `mv -T repos.premove repos`, restore `fstab`, `crypttab` and guards, `daemon-reload`, unmask, start what was stopped. Each action is skipped if it does not apply at that step.
+- Any failed step up to 8, and a missing vault in step 9: unmount if mounted, `chattr -i`, `rmdir /home/saidler/repos`, `mv -T repos.premove repos`, restore `fstab`, `crypttab` and guards, `daemon-reload`, unmask, start what was stopped. Each action is skipped if it does not apply at that step.
+- Once services may have written to the 4TB tree (step 9, or a boot after step 8), a restore first copies the changes back as a rollback does, so that work is not lost.
+- If the unmount, the `fstab` edit or the rename fails, nothing but `user@1000` starts, so I can log in and repair. If the 4TB tree is still mounted then, the state file first records that it may have been written to.
+- `fstab` counts by its fields, not by the exact line. A restore fails if any active entry still mounts something at `/home/saidler/repos`.
 - Power loss or kill: the guards are already on disk, the state file names the authoritative tree, and `repos-move resume` finishes or restores. The runbook holds the same commands for typing by hand.
 
 ### Rollback (after a successful cutover)
 
 - Stops writers exactly as cutover steps 2 to 4.
-- Before the first write, checks that root free space is at least the full size of every new or changed file (from an `rsync` dry run) and aborts otherwise. Then `rsync -aHAX --numeric-ids --delete --backup --backup-dir=/home/saidler/repos.premove-displaced 4tb/repos/ repos.premove/`. The result mirrors the current tree, deletions included, so git refs stay consistent. Every replaced or deleted original is kept in the backup directory.
+- Before the first write, checks that root free space is at least the full size of every new or changed file (from an `rsync` dry run, whole blocks counted) and aborts otherwise. Then `rsync -aHAXc --numeric-ids --delete --backup --backup-dir=/home/saidler/repos.premove-displaced 4tb/repos/ repos.premove/`. The result mirrors the current tree, deletions included, so git refs stay consistent. Every replaced or deleted original is kept in the backup directory.
 - Proves as in step 7, then restores as above, `crypttab`, guards and cron included.
-- `rollback --no-copy`, for a dead 4TB disk: restores `repos.premove` as it is. Work done since cutover is lost unless pushed. It prints that and asks for a typed confirmation.
+- `rollback --no-copy`, for a dead 4TB disk: restores `repos.premove` as it is. Work done since cutover is lost unless pushed. It prints that and asks for a typed confirmation. The choice is on disk before anything stops, so `resume` keeps to it.
+- After `rollback --no-copy`, `syncthing` stays masked, also across a reboot. Its index is outside the tree, so with the old vault it would send deletions and old versions to the peers, which may hold the only good copy. The status gives the command that releases it, to run once the vault is reconciled. `preflight` and `cutover` refuse until then.
 
 ### Implementation Plan
 
@@ -121,25 +125,81 @@ Phases change repo files only. None touches the system.
 #### Phase 3: `bin/repos-move`
 **Model:** opus
 - The script, plus `bin/repos-move-test.sh` wired into `.otto.yml` `test`. Paths and mount checks are overridable so tests run on scratch directories with no root.
-- Tests: empty source aborts; unmounted or unmarked destination aborts; a planted content difference with unchanged size and mtime fails the proof; a `0775` source ends at `0750` with a passing proof; a failure after each step from 5 to 9 restores the original; `resume` after a kill; rollback keeps displaced files.
+- Tests: empty source aborts; unmounted or unmarked destination aborts; a planted content difference with unchanged size and mtime fails the proof; a `0775` source ends at `0750` with a passing proof; a failure after each step from 5 to 8, and a missing vault in step 9, restores the original; a service that does not start in step 9 is reported and leaves the move in place; `resume` after a kill; rollback keeps displaced files.
 - **Success criteria:** `bash bin/repos-move-test.sh` exits 0; `otto ci` exits 0.
 
 ### Operator runbook (mine, after the build merges)
 
-1. `sudo install -D -m 0755 /home/saidler/repos/scottidler/dotfiles/bin/repos-move /root/repos-move/repos-move`
-2. Spike on a scratch directory and a scratch disk image: the `fstab` line, a missing source, an absent disk, a bad key, and `rename` across the bind. Pass: SSH login works within 2 minutes of boot, `docker` stays down, the alert arrives.
-3. `find /home/saidler/.ssh/authorized_keys -type l`: any output means stop. (`~/.ssh/config` already links into `repos`; it is client config.)
-4. `repos-move preflight`, then push what can be pushed.
-5. Enable Syncthing versioning here and on each peer.
-6. `repos-move seed`.
-7. `repos-move cutover`, read `/root/repos-move/status`, then `repos-move verify`.
-8. Reboot, then `repos-move verify` again.
-9. Apply the new crontab with `manifest` in both repos.
+1. `sudo apt install smartmontools`: `preflight` stops without `smartctl`.
+2. `systemctl --user restart sweep-repos-watchdog.service`: the running process still has the old script.
+3. `sudo install -D -m 0755 /home/saidler/repos/scottidler/dotfiles/bin/repos-move /root/repos-move/repos-move`
+4. Spike on a scratch directory and a scratch disk image: the `fstab` line, a missing source, an absent disk, a bad key, and `rename` across the bind. Pass: SSH login works within 2 minutes of boot, `docker` stays down, the alert arrives.
+5. `find /home/saidler/.ssh/authorized_keys -type l`: any output means stop. (`~/.ssh/config` already links into `repos`; it is client config.)
+6. `sudo /root/repos-move/repos-move preflight`, then push what can be pushed.
+7. Enable Syncthing versioning here and on each peer.
+8. `sudo /root/repos-move/repos-move seed`
+9. Log in as root on the console of the machine and stay logged in. Every session of `saidler`, SSH included, ends in the next step.
+10. `systemd-run --collect --unit=repos-cutover /root/repos-move/repos-move cutover`, then read `/root/repos-move/status`. Progress: `tail -f /var/log/repos-move.log`.
+    - `DEGRADED`: the move is done, a service did not start. Repair it, then run `resume` as below.
+    - `RESTORE INCOMPLETE` or `NOT fully in service`: read the log, repair, then run `resume` as below.
+11. `/root/repos-move/repos-move verify`
+12. Reboot, then `sudo /root/repos-move/repos-move verify` again.
+13. Apply the new crontab with `manifest` in both repos.
+
+The other modes that end my sessions:
+
+- `systemd-run --collect --unit=repos-resume /root/repos-move/repos-move resume`
+- `systemd-run --collect --unit=repos-rollback /root/repos-move/repos-move rollback`
+- `systemd-run --collect --pty --unit=repos-rollback /root/repos-move/repos-move rollback --no-copy`, from the root console only. `--pty` is for this mode alone: it asks a question, and from a session of `saidler` the terminal closes half way.
+- `--collect` drops the unit after a failure. Without it, the same `--unit` name is refused until `systemctl reset-failed`.
+
+#### Recovery by hand
+
+Only if `resume` cannot run, as root on the console. First, which tree is current:
+
+- `grep tree= /root/repos-move/state`
+- If that file is damaged: with an active `/home/saidler/repos` line in `/etc/fstab`, the 4TB tree is current. Without one, the original is, unless `/var/log/repos-move.log` has a line `step 6: rollback: copy the changes` with no `proven:` line after it. Then the 4TB tree is.
+
+The original is current (`premove`). Skip the lines that do not apply:
+
+```
+umount /home/saidler/repos
+nano /etc/fstab       # delete the line that mounts /home/saidler/repos
+nano /etc/crypttab    # delete ",nofail" from the 4tb line
+chattr -i /home/saidler/repos
+rmdir /home/saidler/repos
+mv --no-copy -T /home/saidler/repos.premove /home/saidler/repos
+rm /etc/systemd/system/{docker,cron,user@1000}.service.d/50-repos-mounted.conf
+rm /etc/systemd/user/{borg,cortex,syncthing}.service.d/50-repos-mounted.conf
+rm /etc/systemd/system/repos-mounted.service /etc/systemd/system/repos-mounted-alert.service
+systemctl daemon-reload
+systemctl --runtime unmask user@1000.service
+systemctl --global unmask syncthing.service
+systemctl start user@1000.service docker.socket docker.service cron.service anacron.timer
+```
+
+- If `rmdir` says the directory is not empty, do not delete it: rename it with `mv --no-copy -T /home/saidler/repos /home/saidler/repos.stray.1`, and merge it later.
+- Leave out the `syncthing` line if `grep syncthing= /root/repos-move/state` prints `held`, or if work done since the cutover was given up.
+
+The 4TB tree is current (`4tb`):
+
+```
+findmnt /media/saidler/4tb
+echo '/media/saidler/4tb/repos /home/saidler/repos none bind,nofail,x-systemd.requires-mounts-for=/media/saidler/4tb 0 0' >> /etc/fstab    # only if it is not there
+systemctl daemon-reload
+systemctl start home-saidler-repos.mount repos-mounted.service
+ls -d /home/saidler/repos/.repos-on-4tb /home/saidler/repos/scottidler/obsidian/.stfolder
+systemctl --runtime unmask user@1000.service
+systemctl --global unmask syncthing.service
+systemctl start user@1000.service docker.socket docker.service cron.service anacron.timer
+```
+
+- Stop before the `unmask` lines if `ls` misses either path.
 
 ## Acceptance Criteria
 
 - [ ] `findmnt -no SOURCE /home/saidler/repos` prints `/dev/mapper/4tb[/repos]` after a reboot.
-  - Observed on main: `findmnt -no SOURCE /home/saidler/repos` exit 1, no output (not a mount). Needs runbook step 8.
+  - Observed on main: `findmnt -no SOURCE /home/saidler/repos` exit 1, no output (not a mount). Needs runbook step 12.
 - [ ] `test -e /home/saidler/repos/.repos-on-4tb` exits 0.
   - Observed on main: cannot run yet, Phase 3 builds the script that creates it.
 - [ ] `crontab -l | grep -c relocate-targets` prints 0.
@@ -158,9 +218,11 @@ Phases change repo files only. None touches the system.
 - 2026-12-28: `docker` fails closed without the mount; `user@1000` only wants it (no lockout).
 - 2026-12-28: keep the checksum proof and `git fsck`; `rsync` exit codes alone do not meet the no-loss goal.
 - 2026-12-28: rollback needs no ENOSPC workaround beyond a free-space check: it copies only changes into `repos.premove`.
-- 2026-12-28: keep the pre-flight git inventory; runbook step 4 uses it.
+- 2026-12-28: keep the pre-flight git inventory; runbook step 6 uses it.
 - 2026-12-28: the `dotfiles` cron line is gated by `primary-host`; the `scottidler/claude` block is not, so removing it affects every host that applies that manifest. Accepted.
 - 2026-12-28: mode `0750` is set on the source before the copy, not on the destination after it.
+- 2026-12-28: a `docker`, `cron` or other service that does not start in step 9 no longer undoes the move. The implementation audit prompted this: the copy is proven by then, and undoing it writes into the only untouched original and ends every session again for an unrelated fault. Storage failures and a missing vault still undo.
+- 2026-12-28: `syncthing` stays masked after `rollback --no-copy` until I release it by hand. The implementation audit found that the old vault would otherwise overwrite newer work on the peers.
 
 ## Alternatives Considered
 
