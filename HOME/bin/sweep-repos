@@ -2,19 +2,21 @@
 # sweep-repos: reclaim Rust build artifacts across a root (default ~/repos) by
 # running cargo-sweep per repo, enumerating repo-root Cargo.toml files instead
 # of `cargo sweep -r <root>` -- which stalls walking into target/ and any large
-# non-Rust subtrees. `find -maxdepth 3` reads only <root>/<org>/<repo> dir
-# listings and never descends into target/ (depth 4+), so it is fast.
+# non-Rust subtrees. The finds read only the <root>/<org>/<repo> dir listings,
+# plus those of each <repo>/.wt/<worktree>, and never descend into target/, so
+# it is fast.
 #
 # Four modes:
 #   manual    sweep-repos [--time DAYS]            one pass, remove artifacts
 #                                                  older than DAYS (default 14)
 #   watermark sweep-repos --ensure-free GIB        free-space driven: only acts
 #                                                  when free space on the
-#                                                  target-disk filesystem (where
-#                                                  relocate-targets puts each
-#                                                  repo's target/, default the
-#                                                  dedicated SSD -- NOT ~/repos'
-#                                                  filesystem) is below GIB, then
+#                                                  target-disk filesystem (the
+#                                                  one holding the target/ dirs:
+#                                                  relocated there by symlink, or
+#                                                  in place where ~/repos itself
+#                                                  sits on that disk; default the
+#                                                  dedicated SSD) is below GIB, then
 #                                                  sweeps in escalating tiers
 #                                                  (gentlest first) until the
 #                                                  floor is restored, falling
@@ -116,14 +118,14 @@ TIERS=(14 7 3 1)
 FALLBACK_CAP="20GB"
 
 # When 1, sweep_pass/sweep_maxsize_pass skip any repo whose target/ isn't
-# actually relocated onto TARGET_DISK. Set ONLY for watermark/watch mode
+# actually on TARGET_DISK. Set ONLY for watermark/watch mode
 # (below); manual `--time`/`--maxsize` invocations are an explicit request to
 # clean everything under ROOT and keep their original, broader scope.
 #
 # BUG FIXED 2026-07-24: watermark mode swept EVERY repo under ROOT on every
 # trip, including repos whose target/ was never relocated (still local, on
-# ROOT's own filesystem). Sweeping those does nothing to restore TARGET_DISK's
-# free space -- pure collateral risk for zero benefit. Observed: slack-cli
+# ROOT's own filesystem, then a different one). Sweeping those does nothing to
+# restore TARGET_DISK's free space -- pure collateral risk for zero benefit. Observed: slack-cli
 # (local target/) hit "No such file or directory" on
 # target/.fingerprint/*/invoked.timestamp mid-build while TARGET_DISK was
 # below floor and --watch was actively sweeping in the background, even
@@ -148,14 +150,15 @@ usage: sweep-repos [--time DAYS | --ensure-free GIB [--watch SECS] | --maxsize S
                      SIZE (e.g. 5GB), trimming oldest artifacts (overrides
                      --time and --ensure-free)
   --root DIR         search root to enumerate repos under (default: ~/repos)
-  --target-disk DIR  filesystem to check free space on -- must match where
-                     relocate-targets sends target/ dirs
+  --target-disk DIR  filesystem to check free space on -- must be the one that
+                     holds the target/ dirs, symlinked there or in place
                      (default: /media/saidler/intel-480gb-ssd)
   --dest DIR         relocate-targets' DEST, scanned by the orphan pass
                      (default: <target-disk>/cargo-target)
   --dry-run          report only; delete nothing
-Enumerates <root>/<org>/<repo>/Cargo.toml (and, for worktree-managed repos,
-<root>/<org>/<repo>/<worktree>/Cargo.toml) and runs cargo-sweep per repo.
+Enumerates <root>/<org>/<repo>/Cargo.toml, <root>/<org>/<repo>/.wt/*/Cargo.toml
+and every worktree of a bare <root>/<org>/<repo>/.bare, and runs cargo-sweep per
+repo. Watermark mode sweeps only a target/ that is on the target disk.
 
 Orphan pass (watermark, watch and maxsize modes; env):
   SWEEP_ORPHANS=0|1    1 enables it (default: 0, logs "orphan pass disabled")
@@ -167,7 +170,9 @@ Orphan pass (watermark, watch and maxsize modes; env):
   ORPHAN_INTERVAL=SECS watch mode also runs it this often above the floor
                        (default: 86400)
 Removes DEST target dirs no live link owns. Needs the default --root: it
-scans all of DEST, so a narrower root would shrink the live set only.
+scans all of DEST, so a narrower root would shrink the live set only. Aborts
+when DEST is on the same filesystem as / (disk not mounted) or when DEST and
+the root overlap; sharing one disk is fine.
 EOF
 }
 
@@ -227,20 +232,24 @@ else
 fi
 echo "sweep-repos: revision ${rev} (${self})" >&2
 
-# Available GiB on TARGET_DISK -- where relocate-targets actually puts each
-# repo's target/ dir. This is deliberately NOT ROOT's filesystem: ROOT (~/repos)
-# stays roomy forever once targets are relocated, so checking it here would
-# repeat the bug that let the SSD silently fill to 100% (see header comment).
+# Available GiB on TARGET_DISK, the filesystem holding the target/ dirs. This
+# deliberately does not ask about ROOT: where ROOT is on another filesystem, it
+# stays roomy forever once targets are relocated, so checking it would repeat
+# the bug that let the SSD silently fill to 100% (see header comment).
 free_gib() {
   df -B1 --output=avail "${TARGET_DISK}" 2>/dev/null | awk 'NR==2 {printf "%d", $1/1073741824}'
 }
 
-# Whether repo's target/ is a relocate-targets symlink resolving onto
-# TARGET_DISK, vs a plain local directory. See ONLY_RELOCATED above.
+# Whether repo's target/ is on TARGET_DISK, so that sweeping it frees space
+# there. See ONLY_RELOCATED above. Compared by device, not by path: with ~/repos
+# bind-mounted from TARGET_DISK a real target/ is on that disk under a path that
+# does not say so. A missing TARGET_DISK matches nothing (no dev_of fallback to
+# an ancestor, which would match every local target/).
 is_relocated() {
-  local repo="$1" resolved
-  resolved="$(readlink -f "${repo}/target" 2>/dev/null)" || return 1
-  [[ "${resolved}" == "${TARGET_DISK}"/* ]]
+  local repo="$1" target_dev disk_dev
+  target_dev="$(stat -L -c %d -- "${repo}/target" 2>/dev/null)" || return 1
+  disk_dev="$(stat -L -c %d -- "${TARGET_DISK}" 2>/dev/null)" || return 1
+  [[ "${target_dev}" == "${disk_dev}" ]]
 }
 
 # Enumerate every repo-root Cargo.toml under ROOT.
@@ -259,11 +268,18 @@ is_relocated() {
 # invisible to every sweep mode and grew unbounded -- this is what actually
 # drained the disk to 0 bytes.
 #
-# The outer find stays shallow (maxdepth 3, just enough to spot each `.bare`
-# container) so it never descends into target/ -> fast, no stall.
+# Worktrees of a plain repo: <root>/<org>/<repo>/.wt/<branch>/Cargo.toml, where
+# worktrunk puts them (HOME/.config/worktrunk/config.toml). Read from disk, not
+# from git: a dir git has already pruned still holds a target/ to sweep.
+#
+# The outer finds stay shallow (maxdepth 3, just enough to spot each `.bare` or
+# `.wt`) and the .wt one starts at each .wt and reads two levels, so none
+# descends into target/ -> fast, no stall. sort -u: git also lists a .wt/
+# worktree that belongs to a .bare container.
 list_manifests() {
   {
     status=0
+    wt_dirs=()
     find "${ROOT}" -mindepth 3 -maxdepth 3 -name Cargo.toml -type f -print0 || status=1
     find "${ROOT}" -mindepth 3 -maxdepth 3 -name .bare -type d -print0 \
       | {
@@ -289,8 +305,14 @@ list_manifests() {
           done
           (( listed == 0 ))
         } || status=1
+    mapfile -d '' wt_dirs < <(find "${ROOT}" -mindepth 3 -maxdepth 3 -name .wt -type d -print0)
+    wait $! || status=1
+    if (( ${#wt_dirs[@]} )); then
+      # Worktrees come and go: one removed mid-scan is not a broken enumeration.
+      find "${wt_dirs[@]}" -ignore_readdir_race -mindepth 2 -maxdepth 2 -name Cargo.toml -type f -print0 || status=1
+    fi
     (( status == 0 ))
-  } | sort -z
+  } | sort -zu
 }
 
 # Cargo holds <target>/<profile>/.cargo-lock for any build that writes
@@ -414,16 +436,47 @@ orphan_abort() {
   return 1
 }
 
+# Where a path sits on disk, as "<device>:<path inside that filesystem>". A bind
+# mount gives one dir two paths, and only this form shows they are the same.
+# The path may not exist yet. findmnt prints every mount stacked on a
+# mountpoint, oldest first; the last one is the one in use.
+disk_path() {
+  local p="$1" existing dev inner mnt
+  existing="${p}"
+  while [[ ! -e "${existing}" && "${existing}" != "/" ]]; do existing="$(dirname "${existing}")"; done
+  dev="$(findmnt -rno MAJ:MIN -T "${existing}" | tail -n 1)" || return 1
+  inner="$(findmnt -no FSROOT -T "${existing}" | tail -n 1)" || return 1
+  mnt="$(findmnt -no TARGET -T "${existing}" | tail -n 1)" || return 1
+  [[ -n "${dev}" && -n "${inner}" && -n "${mnt}" ]] || return 1
+  printf '%s:%s\n' "${dev}" "${inner%/}${p#"${mnt%/}"}"
+}
+
+# Whether two absolute paths are the same, or one holds the other.
+nested() {
+  local a="${1%/}" b="${2%/}"
+  [[ "${a}" == "${b}" || "${a}" == "${b}"/* || "${b}" == "${a}"/* ]]
+}
+
 # An unmounted SSD leaves DEST as an empty dir (or nothing) on the OS disk, and
-# an empty DEST would read as "no orphans" at best. Same guard as
-# relocate-targets' require_dest_mounted, but it aborts the pass, not the
-# script: the watch loop must keep running.
+# an empty DEST would read as "no orphans" at best. DEST may share a disk with
+# ROOT (~/repos bind-mounted from the target disk), so the unmounted case is
+# "same device as /". Sharing a disk makes overlap possible: a DEST that holds
+# the repos would list every repo's own target/ as an orphan. Aborts the pass,
+# not the script: the watch loop must keep running.
 require_dest_mounted() {
-  local dest_dev repo_dev
-  dest_dev="$(dev_of "${DEST}")"
-  repo_dev="$(dev_of "${ROOT}")"
-  if [[ "${dest_dev}" == "?" || "${dest_dev}" == "${repo_dev}" ]]; then
-    orphan_abort samefs "${DEST} is on the same filesystem as ${ROOT} (dedicated drive not mounted?)"
+  local dest root dest_dev dest_disk root_disk
+  if ! dest="$(realpath -m -- "${DEST}")" || ! root="$(realpath -m -- "${ROOT}")" \
+    || ! dest_disk="$(disk_path "${dest}")" || ! root_disk="$(disk_path "${root}")"; then
+    orphan_abort unlocatable "cannot tell which filesystem ${DEST} and ${ROOT} are on"
+    return 1
+  fi
+  if nested "${dest}" "${root}" || nested "${dest_disk}" "${root_disk}"; then
+    orphan_abort overlap "${DEST} and ${ROOT} overlap"
+    return 1
+  fi
+  dest_dev="$(dev_of "${dest}")"
+  if [[ "${dest_dev}" == "?" || "${dest_dev}" == "$(dev_of /)" ]]; then
+    orphan_abort rootfs "${DEST} is on the same filesystem as / (dedicated drive not mounted?)"
     return 1
   fi
 }

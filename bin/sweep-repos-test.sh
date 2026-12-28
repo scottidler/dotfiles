@@ -3,9 +3,11 @@
 #
 # Every case gets an isolated HOME whose repos/ (ROOT) is its own tmpfs, and a
 # target disk (TD, holding DEST=TD/cargo-target) on a second tmpfs, inside a
-# rootless user+mount namespace. DEST's st_dev differs from ROOT's, so the
-# mount guard passes, and ROOT is ${HOME}/repos, so the default-root scope
-# check passes. sweep-repos prepends ${HOME}/.cargo/bin to PATH, so the cargo
+# rootless user+mount namespace. DEST's st_dev differs from /'s, so the mount
+# guard passes, and ROOT is ${HOME}/repos, so the default-root scope check
+# passes. on_target_disk moves a case's ROOT onto TD behind a bind mount, and
+# in_jail runs the script in a chroot whose / is a scratch tmpfs, so a DEST on
+# /'s own device needs neither root nor a second disk. sweep-repos prepends ${HOME}/.cargo/bin to PATH, so the cargo
 # and cargo-sweep shims live there (a PATH shim alone would lose to the
 # installed binary); they log their args, so the ladder runs without cargo.
 # PATH shims stand in for notify-send (no desktop toasts) and rm (a pause
@@ -92,12 +94,17 @@ EOF
   : > "$LOG"
 }
 
+# on_target_disk: make ROOT a bind mount of TD/repos, as on ripr.
+on_target_disk() { mkdir -p "$TD/repos"; umount "$ROOT"; mount --bind "$TD/repos" "$ROOT"; }
+
 # live <rel>: a repo at ROOT/<rel> whose target links to its DEST dir.
 live() {
   mkdir -p "$ROOT/$1" "$DEST/$1/target/debug"
   touch "$ROOT/$1/Cargo.toml"
   ln -s "$DEST/$1/target" "$ROOT/$1/target"
 }
+# local_repo <rel>: a repo at ROOT/<rel> with a real target/ dir in place.
+local_repo() { mkdir -p "$ROOT/$1/target/debug"; touch "$ROOT/$1/Cargo.toml"; }
 # orphan <rel>: a DEST target dir nothing links to.
 orphan() { mkdir -p "$DEST/$1/target/debug"; echo artifact > "$DEST/$1/target/debug/out"; }
 
@@ -108,6 +115,30 @@ targets() { (cd "$DEST" && find . -type d -name target -prune | sed 's|^\./||' |
 # Orphans the pass reported, relative to DEST.
 reported() { grep -o "sweep-repos: orphan $DEST/[^ ]*" "$LOG" | sed "s|.*$DEST/||" | sort | tr '\n' ' '; }
 
+# Sweeps the cargo shim logged for exactly the repo ROOT/<rel>.
+swept() { grep -c "^cargo-shim: sweep .* $ROOT/$1\$" "$LOG"; }
+
+# in_jail <dir>: runs its arguments with / replaced by a tmpfs that holds every
+# real top-level dir, plus /os-disk with one orphan in it, and reports what is
+# left of the orphan. The mounts live in a namespace of their own, so they are
+# gone before cleanup() removes the fixtures.
+cat > "$W/in_jail" <<'EOF'
+#!/bin/bash
+set -e
+jail="$1"; shift
+mount -t tmpfs tmpfs "$jail"
+for d in /*; do
+  if [ -L "$d" ]; then cp -P "$d" "$jail$d"
+  elif [ -d "$d" ]; then mkdir "$jail$d"; mount --rbind "$d" "$jail$d"; fi
+done
+mkdir -p "$jail/os-disk/cargo-target/o/gone/target"
+rc=0
+chroot "$jail" "$@" || rc=$?
+if [ -d "$jail/os-disk/cargo-target/o/gone/target" ]; then echo kept; else echo removed; fi
+exit "$rc"
+EOF
+SR_WRAP=()   # a command prefix for sr
+
 # sr <shim dir> [VAR=VAL ...] -- <args>: exec the script with this case's HOME
 # and target disk. It execs so that `sr ... & pid=$!` is the script's own pid.
 sr() {
@@ -115,7 +146,7 @@ sr() {
   local -a envs=()
   while [ $# -gt 0 ] && [ "$1" != -- ]; do envs+=("$1"); shift; done
   [ "${1:-}" = -- ] && shift
-  exec ${SR_TIMEOUT:+timeout "$SR_TIMEOUT"} env HOME="$H" SR_LOG="$LOG" SR_TOASTS="$C/toasts" \
+  exec ${SR_TIMEOUT:+timeout "$SR_TIMEOUT"} "${SR_WRAP[@]}" env HOME="$H" SR_LOG="$LOG" SR_TOASTS="$C/toasts" \
     SR_READY="$C/ready" SR_GO="$C/go" PATH="${extra:+$extra:}$SHIMS:$PATH" "${envs[@]}" \
     bash "$SR" --target-disk "$TD" "$@" 2>>"$LOG"
 }
@@ -405,13 +436,115 @@ eq 'dangling: dangling=1 logged' 1 "$(logged 'dangling=1$')"
 eq 'dangling: the unrelated orphan removed' no "$(there "$DEST/o/gone")"
 eq 'dangling: nothing else touched' "$before" "$(cd "$DEST" && find . ! -name .relocate.lock | sort)"
 
-echo "=== same-device DEST ==="
+echo "=== DEST on ROOT's disk, side by side ==="
+fresh
+on_target_disk
+live o/r
+orphan o/gone
+orphans; rc=$?
+eq 'shared disk: exit 0' 0 "$rc"
+eq 'shared disk: the orphan pass runs and removes only the orphan' 'o/r/target ' "$(targets)"
+
+echo "=== DEST on /'s disk: the target disk is not mounted ==="
+fresh
+live o/r
+mkdir "$C/jail"
+SR_WRAP=(unshare -m bash "$W/in_jail" "$C/jail")
+after=$(orphans -- --dest /os-disk/cargo-target); rc=$?
+SR_WRAP=()
+eq 'root disk: exit 1' 1 "$rc"
+eq 'root disk: aborted' 1 "$(logged 'ERROR orphan pass aborted: .* same filesystem as / ')"
+eq 'root disk: zero removals' kept "$after"
+
+echo "=== DEST and ROOT overlap ==="
 fresh
 live o/r
 mkdir -p "$ROOT/dest/o/gone/target"
-orphans -- --dest "$ROOT/dest"; rc=$?
-eq 'same device: aborted' 1 "$(logged 'ERROR orphan pass aborted: .* same filesystem')"
-eq 'same device: zero removals' yes "$(there "$ROOT/dest/o/gone/target")"
+orphans -- --dest "$ROOT/dest"
+eq 'dest in root: aborted' 1 "$(logged 'ERROR orphan pass aborted: .* overlap')"
+eq 'dest in root: zero removals' yes "$(there "$ROOT/dest/o/gone/target")"
+# ROOT is a mount of its own below HOME, so only the two paths show the overlap.
+fresh
+live o/r
+mkdir -p "$H/o/gone/target"
+orphans -- --dest "$H"
+eq 'root below dest: aborted' 1 "$(logged 'ERROR orphan pass aborted: .* overlap')"
+eq 'root below dest: zero removals' yes "$(there "$H/o/gone/target")"
+# Behind the bind mount the two paths share no prefix.
+fresh
+on_target_disk
+live o/r
+local_repo o/plain
+orphans -- --dest "$TD"
+eq 'dest holds the bind source: aborted' 1 "$(logged 'ERROR orphan pass aborted: .* overlap')"
+eq 'dest holds the bind source: a repo target dir survives' yes "$(there "$ROOT/o/plain/target/debug")"
+: > "$LOG"
+mkdir -p "$ROOT/dest/o/gone/target"
+orphans -- --dest "$TD/repos/dest"
+eq 'dest inside the bind source: aborted' 1 "$(logged 'ERROR orphan pass aborted: .* overlap')"
+eq 'dest inside the bind source: zero removals' yes "$(there "$ROOT/dest/o/gone/target")"
+
+echo "=== the ladder sweeps a target by the disk it is on ==="
+fresh
+on_target_disk
+live o/linked
+local_repo o/plain
+mkdir -p "$ROOT/o/away" "$C/other-disk"
+mount -t tmpfs tmpfs "$C/other-disk"
+touch "$ROOT/o/away/Cargo.toml"
+ln -s "$C/other-disk" "$ROOT/o/away/target"
+run "" -- --ensure-free 999999
+umount "$C/other-disk"
+eq 'on the target disk: a real target dir is swept' 5 "$(swept o/plain)"
+eq 'on the target disk: a linked target is swept' 5 "$(swept o/linked)"
+eq 'on the target disk: a link that leaves the disk is not swept' 0 "$(swept o/away)"
+fresh
+live o/linked
+local_repo o/plain
+run "" -- --ensure-free 999999
+eq 'on another disk: a real target dir is not swept' 0 "$(swept o/plain)"
+: > "$LOG"
+# Watch mode, because a one-shot run exits when df fails, before any sweep.
+SR_TIMEOUT=2.5 run "" -- --target-disk "$C/absent" --ensure-free 999999 --watch 60
+eq 'no target disk: nothing is swept' 0 "$(logged 'cargo-shim: sweep')"
+
+echo "=== worktrees under <repo>/.wt ==="
+fresh
+on_target_disk
+local_repo o/r
+local_repo o/r/.wt/feat
+# Neither a crate inside a worktree nor a manifest in target/ is a repo root.
+local_repo o/r/.wt/feat/crates/sub
+local_repo o/r/.wt/feat/target
+# A bare container whose worktree is also under .wt: git and the scan both see it.
+git init -q --bare "$ROOT/o/c/.bare"
+commit=$(git --git-dir="$ROOT/o/c/.bare" -c user.name=t -c user.email=t@t commit-tree -m init \
+  "$(git --git-dir="$ROOT/o/c/.bare" mktree </dev/null)")
+git --git-dir="$ROOT/o/c/.bare" worktree add -q -b both "$ROOT/o/c/.wt/both" "$commit"
+local_repo o/c/.wt/both
+orphan o/gone
+orphans; rc=$?
+eq '.wt: exit 0' 0 "$rc"
+eq '.wt: the worktree is swept' 1 "$(swept o/r/.wt/feat)"
+eq '.wt: a worktree git also lists is swept once' 1 "$(swept o/c/.wt/both)"
+eq '.wt: nothing deeper is swept' 3 "$(logged 'cargo-shim: sweep')"
+eq '.wt: the worktree targets count as live' 1 "$(logged 'orphan pass: links=3 live=3 dangling=0')"
+eq '.wt: the orphan pass still removes the orphan' '' "$(targets)"
+
+echo "=== a failed .wt scan ==="
+fresh
+live o/r
+mkdir -p "$ROOT/o/r/.wt" "$C/find-shim"
+orphan o/gone
+cat > "$C/find-shim/find" <<EOF
+#!/bin/bash
+"$(command -v find)" "\$@" || exit
+case "\$1" in */.wt) exit 1 ;; esac
+EOF
+chmod +x "$C/find-shim/find"
+(sr "$C/find-shim" SWEEP_ORPHANS=1 -- --maxsize 1000GB); rc=$?
+eq '.wt scan failure: exit 1' 1 "$rc"
+eq '.wt scan failure: zero removals' 'o/gone/target o/r/target ' "$(targets)"
 
 echo "=== below the floor: the orphan pass runs before the ladder ==="
 fresh size=1100m
