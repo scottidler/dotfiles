@@ -29,6 +29,9 @@ Environment=SCCACHE_SERVER_PORT=4227
 # a failure, so it would sit dead until the next build re-spawned it (the very hole above).
 # 0 disables the idle shutdown and keeps the unit the single owner of server lifetime.
 Environment=SCCACHE_IDLE_TIMEOUT=0
+# The default fd limit killed the server with "Too many open files (os error 24)" on
+# 2026-12-18 after 3w 4d up; a build client then spawned a stray server that took the port.
+LimitNOFILE=524288
 
 [Install]
 WantedBy=default.target
