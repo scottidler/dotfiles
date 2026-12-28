@@ -255,6 +255,9 @@ build_tree() {
   # A fixture that git fsck rejects, like the ones in gitea and gollum.
   git init -q --bare "$LIVE/org/fixture.git"
   : > "$LIVE/org/fixture.git/refs/heads/.keep"
+  # Two bad refs, made in the opposite order to the copy: git fsck names them in
+  # directory order, so the same repo gives its messages in another order there.
+  : > "$LIVE/org/fixture.git/refs/heads/.gitkeep"
   # An empty .git file, like the one uv leaves in its cache.
   mkdir "$LIVE/org/uv" && : > "$LIVE/org/uv/.git"
   mkdir "$LIVE/odd"
@@ -804,6 +807,29 @@ echo 'LOSE WORK' | rm_ rollback --no-copy
 eq 'partial rollback, then no-copy: warns that the original is part old, part new' '0 yes' "$? $(yes_if grep -q 'part old, part new' "$T/sim/out")"
 }
 
+test_swap() {
+echo "=== repos-swap: the cutover without ending a session ==="
+swap() { ( ulimit -f 65536; exec setsid -w env REPOS_MOVE_TEST_ROOT="$T" REPOS_MOVE_TEST_WAIT=3 "$HERE/repos-swap" > "$T/sim/out" 2>&1 ); }
+ready; unlink "$T/sim/borg-writes"
+echo stale > "$DEST/stale"; echo late > "$LIVE/org/late"
+( cd "$LIVE/org" && exec sleep 60 ) & holder=$!
+swap; rc=$?
+eq 'swap: exit 0 and status' '0 yes' "$rc $(status_has '^OK swap')"
+eq 'swap: a program inside the tree still runs' yes "$(yes_if kill -0 "$holder")"
+eq 'swap: no session is stopped' '0 0' "$(calls 'systemctl.*stop user') $(calls ' mask user@')"
+eq 'swap: mounted from the 4TB disk' '/dev/mapper/4tb[/repos]' "$(mounted)"
+eq 'swap: late work is there, stale files are not' 'late no' "$(cat "$LIVE/org/late") $(yes_if test -e "$LIVE/stale")"
+eq 'swap: the original is set aside whole' yes "$(yes_if diff -r --no-dereference -x "$MARKER" "$PREMOVE" "$LIVE")"
+eq 'swap: everything runs again' "${ALL_ACTIVE/docker.socket /docker.socket repos-mounted.service }" "$(active)"
+rm_ verify; eq 'swap: verify passes' 0 "$?"
+kill "$holder"; wait "$holder" 2>/dev/null
+for at in 'rsync *' 'systemctl daemon-reload*' 'mv *repos.premove*' 'chattr +i*' 'systemctl start home-saidler-repos.mount*'; do
+  ready; unlink "$T/sim/borg-writes"; ctl "fail-once $at"; swap
+  eq "swap, $at fails: exit 1, status says restored" '1 yes' "$? $(status_has 'RESTORED')"
+  restored "swap, $at fails"
+done
+}
+
 test_lock() {
 echo "=== lock ==="
 fresh; mkdir -p "$STATE_DIR"; exec 8> "$STATE_DIR/lock"; flock 8; rm_ preflight
@@ -811,7 +837,7 @@ eq 'lock: a second run is refused' '2 yes' "$? $(yes_if grep -q 'another repos-m
 flock -u 8; exec 8>&-
 }
 
-GROUPS_ALL=(safety preflight seed cutover proof busy steps signals restore resume rollback no_copy lock)
+GROUPS_ALL=(safety preflight seed cutover proof busy steps signals restore resume rollback no_copy swap lock)
 [ $# -gt 0 ] || set -- "${GROUPS_ALL[@]}"
 for group in "$@"; do
   declare -F "test_$group" > /dev/null || die "no such group: $group (${GROUPS_ALL[*]})"

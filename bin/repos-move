@@ -431,7 +431,8 @@ fsck_store() {
     ${alternates:+"GIT_ALTERNATE_OBJECT_DIRECTORIES=$alternates"} -- \
     --git-dir="$2" fsck --no-dangling --no-progress > "$3.raw" 2>&1
   rc=$?
-  while IFS= read -r line || [ -n "$line" ]; do printf '%s\n' "${line//"$1"/TREE}"; done < "$3.raw" > "$3"
+  # Sorted: git names bad refs in directory order, which a copy does not keep.
+  while IFS= read -r line || [ -n "$line" ]; do printf '%s\n' "${line//"$1"/TREE}"; done < "$3.raw" | sort > "$3"
   return "$rc"
 }
 
