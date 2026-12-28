@@ -30,10 +30,11 @@ tasks:
       exit "$WS_RC"
 
   test:
-    help: "Run the sweep-repos, notify-failure and primary-host fixture matrices"
+    help: "Run the sweep-repos, repos-move, notify-failure and primary-host fixture matrices"
     bash: |
       set -e
       bash bin/sweep-repos-test.sh
+      bash bin/repos-move-test.sh
       bash bin/notify-failure-test.sh
       bash bin/primary-host-test.sh
 
