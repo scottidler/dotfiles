@@ -174,3 +174,23 @@
   }
 ]
 ```
+
+## Phase 2: retire both `relocate-targets` cron installers
+### Design decisions
+- `manifest.yml:crontab` is now one `echo ... | crontab -` line for `memwatch`. The `reloc_dest` case, its DEST comment, the `primary-host` gate and the brace group served only the removed line. The "replaces the whole user crontab" comment stays. `primary-host` itself stays: other entries use it.
+- `scottidler/claude` half is commit `0821052f5e17e44d1c7d1e1caa9111435421fc9b` on branch `repos-bind-mount`: drops `relocate-targets-cron` and corrects the two statements in `HOME/.claude/skills/relocate-targets/SKILL.md` that said manifest wires up the cron. The skill and its script stay.
+### Deviations
+- The doc names only `manifest.yml` in `scottidler/claude`; `SKILL.md` was edited too, because the change made it false.
+- `otto ci` in `scottidler/claude` is red: the `voice-guard` engine test "a judge that throws fails open" times out after 5000 ms. It fails the same way on a detached checkout of `origin/main` (`d9a3538`), so it was left alone. The three `claude plugin` steps the task never reached pass when run by hand.
+### Tradeoffs
+- No new test vs a fixture that runs the `crontab` block against a stub `crontab`: the change removes a line, and the fixture would only restate the manifest. The snippet was run once with `| crontab -` replaced by `| cat`; it printed the `memwatch` line alone.
+### Open questions
+- The removed `claude` block was also the only manifest step that made `~/bin/relocate-targets`. Existing links stay; a new host gets none. Is that acceptable for a skill that stays?
+- Removing the entries changes no installed crontab on a host until the `dotfiles` `crontab` entry is applied there (runbook step 9 on `ripr`).
+### Tests proven to fail
+
+```bite
+[
+  {"no-new-tests": "Phase 2 only removes cron installer lines from manifest.yml and the skill text about them; no test reads the manifest, and one would only restate it. The success criterion is an rg over both manifests."}
+]
+```
