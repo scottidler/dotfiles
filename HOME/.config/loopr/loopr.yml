@@ -1,8 +1,16 @@
 # loopr user config, for every target on this machine. A target's own
 # .loopr/config.yml wins over it, and LOOPR_<SECTION>__<KEY> wins over both.
 # `loopr daemon start` prints a warning when it cannot use this file.
+
+# The model behind each tier. Every role that names no model of its own takes one
+# of these, so a new model version is a change here and nowhere else.
+models:
+  primary: claude-sonnet-5-6 # Decomposer, Implementer, Reviewer, audit replacement
+  lightweight: claude-haiku-5-5 # no role uses it by default
+  advisor: claude-opus-5-6 # Director, first reviewer of the audit
+
 agents:
   implementer:
-    # How much tool output the implementer sees, in characters (about 3 per token).
-    latest-turn-chars: 100000 # the last turn, shared between its results; at least 4000
-    older-turns-chars: 100000 # all earlier turns together, newest first; 0 lists them only
+    # How much tool output of one round the implementer sees, in characters
+    # (about 3 per token), shared between its results; at least 4000.
+    max-round-chars: 100000
