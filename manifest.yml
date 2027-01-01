@@ -424,6 +424,9 @@ github:
   scottidler/repo:
     link:
       bin/repo: ~/bin/repo
+  scottidler/libro:
+    link:
+      bin/libro: ~/.local/bin/libro
   mozilla-it/cert-tools:
     link:
       findcert: ~/bin/findcert
