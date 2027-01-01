@@ -688,6 +688,7 @@ aliases:
 
   # tailscale
   ts: tailscale
+  ez: exec zsh
 
   # nanobanana
   nb: nanobanana
